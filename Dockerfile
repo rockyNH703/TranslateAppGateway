@@ -1,5 +1,6 @@
 # TranslateApp gateway. Node 24 runs the TypeScript sources directly (type stripping), so there is no build step.
-FROM node:24-alpine
+# Pinned by digest (multi-arch index, resolved 2026-12-07); bump deliberately.
+FROM node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95706e2498a54
 WORKDIR /app
 ENV NODE_ENV=production
 COPY package.json package-lock.json ./

@@ -220,6 +220,11 @@ describe("gateway security hardening", () => {
     const res = await post("/v1/translate", await session(), { text: "Hi", target: "es" });
     translateBody = null;
     expect(await res.json()).toEqual({ translation: "Hola", source: null, target: "es", numbers_verified: true, characters: 2 });
+    // Real BCP-47 codes, mixed case included, still pass.
+    translateBody = { translation: "Olá", source: "zh-Hans", target: "pt-BR", numbers_verified: true, characters: 2 };
+    const mixed = await post("/v1/translate", await session(), { text: "Hi", target: "es" });
+    translateBody = null;
+    expect(await mixed.json()).toMatchObject({ source: "zh-Hans", target: "pt-BR" });
   });
 
   it("does not pass provider error details to clients and never follows upstream redirects (GW-07, GW-08)", async () => {

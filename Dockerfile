@@ -4,7 +4,9 @@ FROM node:24-alpine@sha256:c20202e30389495313c0525dea9595a486ff2b09dda6bdf40bf95
 WORKDIR /app
 ENV NODE_ENV=production
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
+# npm is only needed to install; removing it drops its bundled packages (e.g. node-tar CVEs) from the runtime image.
+RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force \
+  && rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/corepack /usr/local/bin/npm /usr/local/bin/npx /usr/local/bin/corepack /root/.npm
 COPY src ./src
 COPY contract ./contract
 USER node

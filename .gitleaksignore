@@ -1,0 +1,2 @@
+# RFC 6455 sample nonce ("the sample nonce") in the malformed-upgrade regression test, not a secret.
+68479ce698ae2ce64fc9dfb3ff7fadda19ebd48b:test/security.test.ts:generic-api-key:81

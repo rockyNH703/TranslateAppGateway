@@ -51,16 +51,19 @@ guard_release() {
   [[ "$1" =~ ^r[0-9]{8}T[0-9]{6}Z(-[0-9a-f]{7,12}){3}$ ]] || die "invalid release id '$1'"
 }
 
-take_lock() {
+take_lock() { # take_lock [wait seconds]
   mkdir -p /opt/translateapp
   exec 9>"$LOCK_FILE"
-  flock -n 9 || die "another TranslateApp operation holds $LOCK_FILE"
+  flock -w "${1:-0}" 9 || die "another TranslateApp operation holds $LOCK_FILE"
 }
 
-check_disk() {
-  local avail
+check_disk() { # check_disk [extra bytes needed on top of the floor]
+  local avail need=$((DISK_FLOOR_BYTES + ${1:-0}))
+  # Docker's data must live on / for this check to cover images and volumes.
+  [ "$(df --output=target "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo /)" | tail -1)" = / ] ||
+    die "Docker root is not on /; the disk guard would not cover it"
   avail=$(df -B1 --output=avail / | tail -1 | tr -d ' ')
-  ((avail >= DISK_FLOOR_BYTES)) || die "only $avail bytes free on /, need >= $DISK_FLOOR_BYTES (NetSec needs 5e9)"
+  ((avail >= need)) || die "only $avail bytes free on /, need >= $need (NetSec needs 5e9)"
 }
 
 check_memory() {
@@ -94,7 +97,9 @@ foreign_snapshot() {
   for u in $FOREIGN_UNITS; do
     echo "unit $u $(systemctl show -p ActiveState,NRestarts,ActiveEnterTimestamp --value "$u.service" | tr '\n' ' ')"
   done
-  ss -ltnH | awk '{print "listen", $4}' | grep -v -E ":(4800|4801|20251)$" | sort
+  # Only the other applications' ports: transient listeners (ssh forwards) must not abort a healthy deploy.
+  local p
+  for p in $FORBIDDEN_PORTS; do ss -ltnH "sport = :$p" | awk -v p="$p" '{print "listen", p, $4}'; done | sort
 }
 
 compare_foreign() {
@@ -102,7 +107,7 @@ compare_foreign() {
   after=$(foreign_snapshot)
   if [ "$before" != "$after" ]; then
     diff <(echo "$before") <(echo "$after") >&2 || true
-    die "ALERT: another application's state changed during this operation; investigate before anything else"
+    die "ALERT: another application's state changed during this operation (TranslateApp state is as reported above); investigate now"
   fi
   log "other applications unchanged"
 }

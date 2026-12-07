@@ -4,6 +4,7 @@
 set -uo pipefail
 . "$(dirname "$0")/lib.sh"
 init_env "${1:-}"
+set +e # lib.sh enables -e; a failing probe must reach the alert, not end the script silently
 # shellcheck disable=SC1091
 [ -f "$ETC_DIR/alert.env" ] && . "$ETC_DIR/alert.env"
 problems=()

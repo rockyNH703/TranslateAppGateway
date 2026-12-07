@@ -18,11 +18,8 @@ put() { # put <name> <uid> <value>
 }
 
 put gateway_token_secret 1000 "$(openssl rand -base64 48 | tr -d '\n')"
-if [ ! -e "$ETC_DIR/secrets/db_password" ]; then
-  pw=$(openssl rand -hex 32)
-  put db_password 999 "$pw"
-  put database_url 1000 "postgres://translateapp:$pw@postgres:5432/translateapp"
-  unset pw
-fi
+[ -e "$ETC_DIR/secrets/db_password" ] || put db_password 999 "$(openssl rand -hex 32)"
+# Derived from the stored password, so a run interrupted between the two files can simply be repeated.
+put database_url 1000 "postgres://translateapp:$(cat "$ETC_DIR/secrets/db_password")@postgres:5432/translateapp"
 [ -e "$ETC_DIR/secrets/ollalink_api_key" ] || log "ollalink_api_key missing: the owner installs it (see the header)"
 [ -e "$ETC_DIR/deploy.conf" ] || log "create $ETC_DIR/deploy.conf with PUBLIC_HOST=<hostname>"

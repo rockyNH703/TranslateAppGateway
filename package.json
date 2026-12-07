@@ -12,7 +12,17 @@
     "dev": "node --env-file-if-exists=.env --watch src/server.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
-    "test:live": "node scripts/live-test.ts"
+    "test:live": "node scripts/live-test.ts",
+    "deploy:translate": "bash deploy/vm/push.sh prod",
+    "deploy:translate:staging": "bash deploy/vm/push.sh staging",
+    "preflight:translate": "ssh -o BatchMode=yes ${VM:-root@10.1.50.94} bash /opt/translateapp/bin/preflight.sh prod",
+    "status:translate": "ssh -o BatchMode=yes ${VM:-root@10.1.50.94} bash /opt/translateapp/bin/status.sh prod",
+    "rollback:translate": "ssh -o BatchMode=yes ${VM:-root@10.1.50.94} bash /opt/translateapp/bin/rollback.sh prod",
+    "backup:translate": "ssh -o BatchMode=yes ${VM:-root@10.1.50.94} bash /opt/translateapp/bin/backup.sh prod",
+    "backups:pull:translate": "bash deploy/vm/pull-backups.sh prod",
+    "status:translate:staging": "ssh -o BatchMode=yes ${VM:-root@10.1.50.94} bash /opt/translateapp-staging/bin/status.sh staging",
+    "validate:deploy": "bash deploy/vm/validate.sh",
+    "restore:translate": "ssh -o BatchMode=yes ${VM:-root@10.1.50.94} bash /opt/translateapp/bin/restore.sh prod"
   },
   "dependencies": {
     "pg": "8.23.1",

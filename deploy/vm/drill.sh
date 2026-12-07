@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # drill.sh staging <release-A> <release-B>   Owner-approved failure drills, STAGING ONLY (refuses prod).
 # Both releases must already be uploaded (push.sh staging, twice). Prints PASS/FAIL per drill; exits non-zero on any FAIL.
-# Precondition for (c): /etc/translateapp-staging/gateway.env sets a small TRANSLATE_CHARS_PER_HOUR (e.g. 2000).
+# Precondition for (c): /etc/translateapp-staging/gateway.env sets TRANSLATE_CHARS_PER_HOUR=40 (about 3 real calls).
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 [ "${1:-}" = staging ] || die "drill.sh runs only against staging"
@@ -40,11 +40,12 @@ ok=1; for _ in $(seq 1 20); do [ "$(edge "http://127.0.0.1:$EDGE_PORT/readyz")" 
 result $ok "b readyz 200 within 40 s after the DB returns"
 
 # (c) spend survives a gateway restart: exhaust the small hourly budget, restart, expect it still exhausted
-t=$(token); code=200; for _ in $(seq 1 200); do code=$(translate "$t"); [ "$code" = 200 ] || break; done
-[ "$code" = 503 ] || [ "$code" = 429 ]; result $? "c budget exhausted before restart ($code)"
+# Only the hourly budget answers 503; a 429 would be a per-minute limit, which is not persisted and proves nothing.
+t=$(token); code=200; for _ in $(seq 1 10); do code=$(translate "$t"); [ "$code" = 200 ] || break; done
+[ "$code" = 503 ]; result $? "c hourly budget exhausted before restart ($code)"
 sleep 6 # one flush interval
 docker restart "$PROJECT-gateway" >/dev/null; wait_healthy
-t=$(token); code=$(translate "$t"); { [ "$code" = 503 ] || [ "$code" = 429 ]; }; result $? "c budget still exhausted after restart ($code)"
+t=$(token); code=$(translate "$t"); [ "$code" = 503 ]; result $? "c budget still exhausted after restart ($code)"
 
 # (d) edge limits
 head -c 71680 /dev/zero | tr '\0' 'a' >/tmp/translateapp-drill-body

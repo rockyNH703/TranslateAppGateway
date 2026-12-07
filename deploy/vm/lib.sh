@@ -141,6 +141,14 @@ ETC_DIR=$ETC_DIR
 EOF
 }
 
+# render_edge <release dir> <hostname>: writes the release's edge config for that public hostname.
+render_edge() {
+  [[ "$2" =~ ^[a-z0-9.-]+$ ]] || die "invalid hostname '$2'"
+  sed "s/__PUBLIC_HOST__/$2/g" "$1/kit/edge.conf.template" |
+    { if [ "$ENVIRONMENT" = staging ]; then grep -v '# prod-only'; else cat; fi; } >"$1/edge.conf"
+  chmod 0644 "$1/edge.conf"
+}
+
 # Waits for the edge (and through it the gateway) to answer; returns non-zero on timeout.
 wait_healthy() {
   local host i

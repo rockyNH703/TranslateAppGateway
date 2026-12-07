@@ -65,6 +65,7 @@ All containers: read-only root, `cap_drop: ALL`, `no-new-privileges`, `memswap_l
 Gateway (8787) and Postgres (5432) listen only inside Docker networks.
 
 ## 6. Domain, DNS, TLS and tunnel
+**Current mode (owner decision D-021, 2026-12-07): Cloudflare quick tunnel.** `translateapp-quicktunnel.service` runs`cloudflared tunnel --url http://127.0.0.1:4800 --metrics 127.0.0.1:20251` (no account, no DNS, no token). The publicname is a random `*.trycloudflare.com` that changes on every tunnel restart (reboot, crash); `tunnel-sync.sh` (run bythe unit after start) reads it from `127.0.0.1:20251/quicktunnel`, stores it in `/etc/translateapp/deploy.conf` and`/opt/translateapp/PUBLIC_URL`, re-renders the edge and recreates edge + gateway so `server_name` and`ALLOWED_ORIGINS` follow. The web app calls its gateway same-origin, so it keeps working after a name change; desktop andmobile builds cannot be pointed at a changing name. Cloudflare positions quick tunnels for testing: no uptime guarantee,a concurrency limit, and no Server-Sent Events (clients use JSON translate; WebSockets work). The named-tunnel setupbelow stays the recommended production setup; `install-units.sh` switches to it when a token exists.
 - Hostname `translate.namahos.com` on the owner's existing Cloudflare zone, served by a **new** named tunnel created by
   the owner in the Cloudflare dashboard (public hostname → `http://127.0.0.1:4800`). Only the tunnel token is placed in
   `/etc/translateapp/cloudflared.env`. TLS terminates at Cloudflare (HTTPS + WSS); the tunnel is outbound-only, so no

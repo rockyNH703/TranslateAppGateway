@@ -25,10 +25,7 @@ for s in ollalink_api_key gateway_token_secret database_url db_password; do
 done
 BEFORE=$(foreign_snapshot)
 
-# Edge config for this release.
-sed "s/__PUBLIC_HOST__/$public_host/g" "$REL_DIR/kit/edge.conf.template" |
-  { if [ "$ENVIRONMENT" = staging ]; then grep -v '# prod-only'; else cat; fi; } >"$REL_DIR/edge.conf"
-chmod 0644 "$REL_DIR/edge.conf"
+render_edge "$REL_DIR" "$public_host"
 
 # Gateway image, built here (D-020 #2), at low priority so the other applications keep the CPU.
 image=translateapp-gateway:$RELEASE

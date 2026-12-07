@@ -5,6 +5,7 @@
 Description=TranslateApp Cloudflare tunnel
 After=network-online.target docker.service
 Wants=network-online.target
+Conflicts=translateapp-quicktunnel.service
 
 [Service]
 # cloudflared.env holds TUNNEL_TOKEN=... (0600 root); the token never appears on the command line.

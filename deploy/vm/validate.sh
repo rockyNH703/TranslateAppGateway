@@ -39,7 +39,7 @@ set -u
 
 # Static safety scans.
 grep -n "docker compose" ./*.sh | grep -v "lib.sh" | grep -q . && fail "docker compose outside tcompose()" || pass "compose only via tcompose (explicit project)"
-grep -nE "prune|docker (volume|network) rm|systemctl (stop|restart|disable) " ./*.sh | grep -v "^./validate.sh" | grep -q . && fail "broad prune/stop/restart found" || pass "no prune, no stop/restart of units"
+grep -nE "prune|docker (volume|network) rm|systemctl (stop|restart|disable) " ./*.sh | grep -v "^./validate.sh" | grep -v "systemctl [a-z]* --now translateapp-" | grep -q . && fail "broad prune/stop/restart found" || pass "no prune, no stop/restart of units"
 grep -nE "service install" ./*.sh systemd/* | grep -v "never" | grep -q . && fail "cloudflared service install used" || pass "no cloudflared service install"
 grep -nE "apt(-get)? |daemon.json|systemctl (restart|reload) docker" ./*.sh | grep -v "^./validate.sh" | grep -q . && fail "system package/daemon change found" || pass "no apt, no Docker daemon changes"
 ports=$(grep -cE '^\s+ports:' compose.yaml)

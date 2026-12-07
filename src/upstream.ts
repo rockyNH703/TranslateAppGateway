@@ -1,0 +1,86 @@
+import { HttpError } from "./errors.ts";
+
+export interface UpstreamRequest {
+  method?: "GET" | "POST";
+  body?: unknown;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  accept?: string;
+}
+
+export interface Upstream {
+  /** Calls the provider and returns the parsed JSON body, mapping failures to gateway errors. */
+  json(url: string, request?: UpstreamRequest): Promise<unknown>;
+  /** Calls the provider and returns the successful response with its body unread (audio, SSE). */
+  raw(url: string, request?: UpstreamRequest): Promise<Response>;
+}
+
+export type Logger = (level: "info" | "warn" | "error", message: string, fields?: Record<string, unknown>) => void;
+
+async function providerMessage(response: Response): Promise<{ code?: string; message?: string }> {
+  try {
+    const data = (await response.json()) as { error?: { code?: string; message?: string; type?: string } | string };
+    if (typeof data.error === "string") return { message: data.error };
+    return { code: data.error?.code ?? data.error?.type, message: data.error?.message };
+  } catch {
+    return {};
+  }
+}
+
+/** Translates a provider failure into the gateway's error contract without leaking credentials or internals. */
+async function mapFailure(response: Response, log: Logger, url: string): Promise<HttpError> {
+  const { code, message } = await providerMessage(response);
+  const status = response.status;
+  if (status === 400 || status === 422) {
+    if (code === "unsupported_language") return new HttpError(400, "unsupported_language", message ?? "Unsupported language.");
+    return new HttpError(400, "bad_request", message ?? "The provider rejected the request.");
+  }
+  if (status === 413) return new HttpError(413, "payload_too_large", "The request is too large.");
+  if (status === 429 || status === 503) {
+    const retry = Number(response.headers.get("retry-after")) || 5;
+    return new HttpError(503, "busy", "The AI service is busy. Try again shortly.", retry);
+  }
+  if (status === 401 || status === 403) log("error", "provider rejected the gateway credentials", { url: new URL(url).host, status });
+  else log("warn", "provider error", { url: new URL(url).host, status });
+  return new HttpError(502, "upstream_unavailable", "The AI service is unavailable. Try again shortly.");
+}
+
+export function createUpstream(key: string, log: Logger, fetchImpl: typeof fetch = globalThis.fetch): Upstream {
+  async function raw(url: string, request: UpstreamRequest = {}): Promise<Response> {
+    const timeout = AbortSignal.timeout(request.timeoutMs ?? 30_000);
+    const signal = request.signal ? AbortSignal.any([timeout, request.signal]) : timeout;
+    const hasBody = request.body !== undefined;
+    let response: Response;
+    try {
+      response = await fetchImpl(url, {
+        method: request.method ?? (hasBody ? "POST" : "GET"),
+        headers: {
+          "X-NH-GPU-Key": key,
+          Accept: request.accept ?? "application/json",
+          ...(hasBody ? { "Content-Type": "application/json" } : {}),
+        },
+        body: hasBody ? JSON.stringify(request.body) : undefined,
+        signal,
+      });
+    } catch (error) {
+      if (timeout.aborted) throw new HttpError(504, "upstream_timeout", "The AI service took too long to answer.");
+      if (request.signal?.aborted) throw error;
+      log("warn", "provider unreachable", { url: new URL(url).host, error: (error as Error).message });
+      throw new HttpError(502, "upstream_unavailable", "The AI service is unreachable. Try again shortly.");
+    }
+    if (!response.ok) throw await mapFailure(response, log, url);
+    return response;
+  }
+
+  return {
+    raw,
+    async json(url, request) {
+      const response = await raw(url, request);
+      try {
+        return (await response.json()) as unknown;
+      } catch {
+        throw new HttpError(502, "upstream_unavailable", "The AI service sent an unreadable answer.");
+      }
+    },
+  };
+}

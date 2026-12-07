@@ -1,0 +1,98 @@
+import type { LanguageInfo, Voice } from "../contract/api.ts";
+import type { Config } from "./config.ts";
+import type { Upstream } from "./upstream.ts";
+
+const TTL_MS = 10 * 60_000;
+
+/** App codes ("pt-BR", "zh-Hans", "en-US") map to the provider's base code ("pt", "zh", "en"). */
+export function normalizeCode(code: string): string {
+  return code.trim().toLowerCase().split(/[-_]/)[0];
+}
+
+type Row = Record<string, unknown>;
+const rows = (data: unknown): Row[] =>
+  data && typeof data === "object" && Array.isArray((data as { data?: unknown }).data) ? ((data as { data: Row[] }).data) : [];
+const str = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+
+export interface Catalog {
+  languages(): Promise<LanguageInfo[]>;
+  voices(): Promise<Voice[]>;
+  language(code: string): Promise<LanguageInfo | undefined>;
+}
+
+/** Merges the three providers' language lists into one, cached for ten minutes (a failed load is not cached). */
+export function createCatalog(config: Config, upstream: Upstream): Catalog {
+  let languagesCache: { at: number; value: Promise<LanguageInfo[]> } | null = null;
+  let voicesCache: { at: number; value: Promise<Voice[]> } | null = null;
+
+  async function loadLanguages(): Promise<LanguageInfo[]> {
+    const [ai, asr, tts] = await Promise.all([
+      upstream.json(`${config.upstream.ai}/v1/languages`),
+      upstream.json(`${config.upstream.asrHttp}/v1/languages`),
+      upstream.json(`${config.upstream.tts}/v1/languages`),
+    ]);
+    const byCode = new Map<string, LanguageInfo>();
+    const entry = (code: string, name: string) => {
+      const existing = byCode.get(code);
+      if (existing) return existing;
+      const created: LanguageInfo = { code, name, translate: false, asr: null, tts: null };
+      byCode.set(code, created);
+      return created;
+    };
+    for (const row of rows(ai)) {
+      const code = str(row.code);
+      if (code) entry(code, str(row.name) ?? code).translate = true;
+    }
+    for (const row of rows(asr)) {
+      const code = str(row.code);
+      const locale = str(row.locale);
+      if (code && locale) entry(code, str(row.name) ?? code).asr = { locale, auto_detect: row.auto_detect === true };
+    }
+    for (const row of rows(tts)) {
+      const code = str(row.code);
+      if (!code) continue;
+      const voices = Array.isArray(row.voices) ? row.voices.filter((v): v is string => typeof v === "string") : [];
+      entry(code, str(row.name) ?? code).tts = { default_voice: str(row.default_voice), voices };
+    }
+    return [...byCode.values()];
+  }
+
+  async function loadVoices(): Promise<Voice[]> {
+    const data = (await upstream.json(`${config.upstream.tts}/voices`)) as { voices?: Row[] };
+    return (data.voices ?? []).flatMap((v): Voice[] => {
+      const id = str(v.id);
+      if (!id) return [];
+      const list = (value: unknown) => (Array.isArray(value) ? value.filter((x): x is string => typeof x === "string") : []);
+      return [
+        {
+          id,
+          name: str(v.name) ?? id,
+          gender: str(v.gender),
+          languages: list(v.languages),
+          default_for: list(v.default_for),
+          engine: str(v.engine) ?? "unknown",
+          instructions: v.instructions === true,
+        },
+      ];
+    });
+  }
+
+  function cached<T>(get: () => { at: number; value: Promise<T> } | null, set: (c: { at: number; value: Promise<T> } | null) => void, load: () => Promise<T>) {
+    const hit = get();
+    if (hit && Date.now() - hit.at < TTL_MS) return hit.value;
+    const value = load();
+    set({ at: Date.now(), value });
+    value.catch(() => set(null));
+    return value;
+  }
+
+  const languages = () => cached(() => languagesCache, (c) => (languagesCache = c), loadLanguages);
+  return {
+    languages,
+    voices: () => cached(() => voicesCache, (c) => (voicesCache = c), loadVoices),
+    async language(code) {
+      const base = normalizeCode(code);
+      return (await languages()).find((l) => l.code === base);
+    },
+  };
+}

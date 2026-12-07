@@ -1,0 +1,8 @@
+node_modules/
+coverage/
+*.log
+# secrets: only the example is committed
+.env
+.env.*
+!.env.example
+ollalink_apis.txt

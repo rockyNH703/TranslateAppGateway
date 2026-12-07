@@ -1,0 +1,200 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { Platform, SessionResponse, TranslateResponse } from "../contract/api.ts";
+import { bearerToken, PLATFORMS, signToken, type TokenClaims, verifyToken } from "./auth.ts";
+import { type Catalog, normalizeCode } from "./catalog.ts";
+import type { Config } from "./config.ts";
+import { badRequest, errorBody, HttpError } from "./errors.ts";
+import { clientIp, readJson, sendJson } from "./http.ts";
+import type { RateLimiter } from "./rateLimit.ts";
+import type { Logger, Upstream } from "./upstream.ts";
+
+export interface Limiters {
+  sessionsPerIp: RateLimiter;
+  requestsPerIp: RateLimiter;
+  requestsPerClient: RateLimiter;
+  ttsPerClient: RateLimiter;
+}
+
+interface Deps {
+  config: Config;
+  catalog: Catalog;
+  upstream: Upstream;
+  limiters: Limiters;
+  log: Logger;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const DESIGN_INSTRUCTIONS = "A calm, clear, natural speaking voice.";
+
+function text(value: unknown, field: string, max: number): string {
+  if (typeof value !== "string" || !value.trim()) throw badRequest(`\`${field}\` must be a non-empty string.`);
+  if (value.length > max) throw new HttpError(413, "payload_too_large", `\`${field}\` is longer than ${max} characters.`);
+  return value;
+}
+
+function optional(value: unknown, field: string, max: number): string | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  return text(value, field, max);
+}
+
+function limit(limiter: RateLimiter, key: string): void {
+  const wait = limiter.take(key);
+  if (wait > 0) throw new HttpError(429, "rate_limited", "Too many requests. Slow down and retry.", wait);
+}
+
+export function createRoutes({ config, catalog, upstream, limiters, log }: Deps) {
+  function authenticate(req: IncomingMessage): TokenClaims {
+    const token = bearerToken(req.headers.authorization);
+    if (!token) throw new HttpError(401, "unauthorized", "Send Authorization: Bearer <token> from POST /v1/session.");
+    return verifyToken(token, config.tokenSecret);
+  }
+
+  /** Aborts the provider call when the client goes away, so abandoned requests do not burn capacity. */
+  function clientAbort(res: ServerResponse): AbortSignal {
+    const controller = new AbortController();
+    res.on("close", () => {
+      if (!res.writableFinished) controller.abort();
+    });
+    return controller.signal;
+  }
+
+  async function session(req: IncomingMessage, res: ServerResponse) {
+    limit(limiters.sessionsPerIp, clientIp(req, config.trustProxy));
+    const body = await readJson(req, 4096);
+    if (typeof body.client_id !== "string" || !UUID.test(body.client_id)) throw badRequest("`client_id` must be a UUID.");
+    if (!PLATFORMS.includes(body.platform as Platform)) throw badRequest(`\`platform\` must be one of: ${PLATFORMS.join(", ")}.`);
+    optional(body.app_version, "app_version", 32);
+    const { token, claims } = signToken({ sub: body.client_id.toLowerCase(), plt: body.platform as Platform }, config.tokenSecret, config.tokenTtlSeconds);
+    const response: SessionResponse = {
+      token,
+      token_type: "Bearer",
+      expires_in: config.tokenTtlSeconds,
+      expires_at: new Date(claims.exp * 1000).toISOString(),
+    };
+    sendJson(res, 201, response);
+  }
+
+  async function translateCode(value: string, field: string): Promise<string> {
+    const language = await catalog.language(value);
+    if (!language?.translate) {
+      const supported = (await catalog.languages()).filter((l) => l.translate).map((l) => l.code);
+      throw new HttpError(400, "unsupported_language", `\`${field}\` must be one of: ${supported.join(", ")}.`);
+    }
+    return language.code;
+  }
+
+  async function translate(req: IncomingMessage, res: ServerResponse) {
+    const body = await readJson(req, 32 * 1024);
+    const input = text(body.text, "text", 5000);
+    const target = await translateCode(text(body.target, "target", 20), "target");
+    const sourceRaw = optional(body.source, "source", 20);
+    const source = sourceRaw && sourceRaw !== "auto" ? await translateCode(sourceRaw, "source") : undefined;
+    const stream = (req.headers.accept ?? "").includes("text/event-stream");
+    const upstreamBody = { text: input, target, ...(source ? { source } : {}), ...(stream ? { stream: true } : {}) };
+    const signal = clientAbort(res);
+    const url = `${config.upstream.ai}/v1/translate`;
+
+    if (stream) {
+      const response = await upstream.raw(url, { body: upstreamBody, signal, accept: "text/event-stream" });
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-store",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+        "X-Content-Type-Options": "nosniff",
+      });
+      try {
+        // The provider's SSE events already match the contract (delta / done with snake_case fields).
+        for await (const chunk of response.body ?? []) res.write(chunk);
+      } catch (error) {
+        if (!signal.aborted) {
+          log("warn", "translate stream interrupted", { error: (error as Error).message });
+          res.write(`event: error\ndata: ${JSON.stringify(errorBody("upstream_unavailable", "The translation stream was interrupted."))}\n\n`);
+        }
+      }
+      res.end();
+      return;
+    }
+
+    const data = (await upstream.json(url, { body: upstreamBody, signal })) as Record<string, unknown>;
+    if (typeof data.translation !== "string") throw new HttpError(502, "upstream_unavailable", "The AI service sent an unexpected answer.");
+    const response: TranslateResponse = {
+      translation: data.translation,
+      source: typeof data.source === "string" ? data.source : null,
+      target: typeof data.target === "string" ? data.target : target,
+      numbers_verified: data.numbers_verified === true,
+      characters: typeof data.characters === "number" ? data.characters : input.length,
+    };
+    sendJson(res, 200, response);
+  }
+
+  async function voices(url: URL, res: ServerResponse) {
+    const language = url.searchParams.get("language");
+    const all = await catalog.voices();
+    const code = language ? normalizeCode(language) : null;
+    sendJson(res, 200, { data: code ? all.filter((v) => v.languages.includes(code)) : all });
+  }
+
+  async function tts(req: IncomingMessage, res: ServerResponse, claims: TokenClaims) {
+    limit(limiters.ttsPerClient, claims.sub);
+    const body = await readJson(req, 32 * 1024);
+    const input = text(body.text, "text", 4000);
+    const languageCode = text(body.language, "language", 20);
+    const requestedVoice = optional(body.voice, "voice", 40);
+    const instructions = optional(body.instructions, "instructions", 300);
+    if (body.format !== undefined && body.format !== "mp3" && body.format !== "wav") throw badRequest("`format` must be mp3 or wav.");
+    const format = body.format === "wav" ? "wav" : "mp3";
+
+    const language = await catalog.language(languageCode);
+    if (!language?.tts) throw new HttpError(400, "unsupported_language", "Text-to-speech does not support this language.");
+    if (requestedVoice && !language.tts.voices.includes(requestedVoice)) {
+      throw badRequest(`Voice "${requestedVoice}" does not speak ${language.name}. GET /v1/tts/voices?language=${language.code} lists the voices.`);
+    }
+    const voice = requestedVoice ?? language.tts.default_voice ?? "design";
+    const design = voice === "design";
+    const upstreamBody = { input, voice, ...(design ? { instructions: instructions ?? DESIGN_INSTRUCTIONS } : {}) };
+    const route = format === "wav" ? "/tts" : "/v1/audio/speech";
+    const response = await upstream.raw(`${config.upstream.tts}${route}`, {
+      body: upstreamBody,
+      // The design voice (VoxCPM2) loads on demand and can take ~35 s on a cold start.
+      timeoutMs: design ? 90_000 : 30_000,
+      signal: clientAbort(res),
+      accept: format === "wav" ? "audio/wav" : "audio/mpeg",
+    });
+    const headers: Record<string, string> = {
+      "Content-Type": format === "wav" ? "audio/wav" : "audio/mpeg",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
+      "X-Voice": voice,
+    };
+    const length = response.headers.get("content-length");
+    if (length) headers["Content-Length"] = length;
+    res.writeHead(200, headers);
+    for await (const chunk of response.body ?? []) res.write(chunk);
+    res.end();
+  }
+
+  return async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const url = new URL(req.url ?? "/", "http://gateway.local");
+    const route = `${req.method} ${url.pathname}`;
+    if (route === "GET /healthz") return sendJson(res, 200, { status: "ok" });
+    if (route === "POST /v1/session") return session(req, res);
+    if (!url.pathname.startsWith("/v1/")) throw new HttpError(404, "not_found", "No such route.");
+
+    const claims = authenticate(req);
+    limit(limiters.requestsPerIp, clientIp(req, config.trustProxy));
+    limit(limiters.requestsPerClient, claims.sub);
+    switch (route) {
+      case "GET /v1/languages":
+        return sendJson(res, 200, { data: await catalog.languages() });
+      case "POST /v1/translate":
+        return translate(req, res);
+      case "GET /v1/tts/voices":
+        return voices(url, res);
+      case "POST /v1/tts":
+        return tts(req, res, claims);
+      default:
+        throw new HttpError(404, "not_found", "No such route.");
+    }
+  };
+}

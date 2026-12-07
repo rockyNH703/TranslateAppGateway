@@ -1,0 +1,26 @@
+{
+  "name": "translateapp-gateway",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Central API gateway for TranslateApp: one contract for web, Windows, macOS, Android and iOS. Holds the OllaLink partner key server-side.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/server.ts",
+    "dev": "node --env-file-if-exists=.env --watch src/server.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:live": "node scripts/live-test.ts"
+  },
+  "dependencies": {
+    "ws": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/ws": "8.18.2",
+    "typescript": "~6.0.3",
+    "vitest": "5.1.2"
+  }
+}

@@ -17,6 +17,8 @@ interface Deps {
   catalog: Catalog;
   connectsPerClient: RateLimiter;
   connectsPerIp: RateLimiter;
+  /** Counts a rejected connection for the security-event store. */
+  audit?: (reason: string, ipFingerprint: string) => void;
   log: Logger;
   openUpstream?: OpenUpstream;
 }
@@ -38,7 +40,7 @@ function reject(socket: Duplex, status: number, reason: string): void {
 }
 
 /** Realtime speech-to-text: authenticates the client, then relays PCM16 audio to OllaLink and normalised events back. */
-export function createAsrRelay({ config, catalog, connectsPerClient, connectsPerIp, log, openUpstream = defaultOpenUpstream }: Deps) {
+export function createAsrRelay({ config, catalog, connectsPerClient, connectsPerIp, log, audit, openUpstream = defaultOpenUpstream }: Deps) {
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: 64 * 1024,
@@ -322,6 +324,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
       const ip = clientIp(req, config.trustProxyHops);
       const refuse = (status: number, reason: string, why: string) => {
         log("warn", "asr upgrade rejected", { reason: why, ip: tag(ip) });
+        audit?.(why, tag(ip));
         reject(socket, status, reason);
         return true;
       };

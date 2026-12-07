@@ -2,15 +2,30 @@ import { createServer, type Server } from "node:http";
 import { createAsrRelay, type OpenUpstream } from "./asr.ts";
 import { createCatalog } from "./catalog.ts";
 import type { Config } from "./config.ts";
-import { applyCors, clientIp, fingerprint, sendError } from "./http.ts";
+import { applyCors, clientIp, fingerprint, sendError, sendJson } from "./http.ts";
+import { createPersistence } from "./persistence.ts";
 import { Budget, KeyedBudget, RateLimiter } from "./rateLimit.ts";
 import { createRoutes } from "./routes.ts";
+import type { Store } from "./store.ts";
 import { createUpstream, type Logger } from "./upstream.ts";
+
+const DRAIN_MS = 8_000; // in-flight requests get this long after SIGTERM before connections are cut
 
 export interface AppOptions {
   fetchImpl?: typeof fetch;
   openUpstream?: OpenUpstream;
   log?: Logger;
+  /** Persistent store; null keeps everything in memory. */
+  store?: Store | null;
+  /** True when a database is configured but could not be reached at startup (/readyz then reports 503). */
+  storeRequired?: boolean;
+}
+
+export interface App {
+  server: Server;
+  /** Restores persisted budgets; call before listening. */
+  init: () => Promise<void>;
+  close: () => Promise<void>;
 }
 
 /** Structured JSON logs. Never pass secrets, tokens, audio or user text to the logger. */
@@ -20,7 +35,7 @@ export const jsonLogger: Logger = (level, message, fields = {}) => {
   else console.log(line);
 };
 
-export function createApp(config: Config, options: AppOptions = {}): { server: Server; close: () => Promise<void> } {
+export function createApp(config: Config, options: AppOptions = {}): App {
   const log = options.log ?? jsonLogger;
   const upstream = createUpstream(config.ollalinkKey, log, options.fetchImpl);
   const catalog = createCatalog(config, upstream);
@@ -40,7 +55,24 @@ export function createApp(config: Config, options: AppOptions = {}): { server: S
   const asrConnects = new RateLimiter(config.limits.asrConnectsPerClientPerMinute);
   const asrConnectsPerIp = new RateLimiter(config.limits.asrConnectsPerIpPerMinute);
   const handle = createRoutes({ config, catalog, upstream, limiters, budgets, log });
-  const asr = createAsrRelay({ config, catalog, connectsPerClient: asrConnects, connectsPerIp: asrConnectsPerIp, log, openUpstream: options.openUpstream });
+  const persistence = createPersistence(
+    options.store ?? null,
+    {
+      global: { translate: budgets.translateChars, tts: budgets.ttsChars },
+      perIp: { translate_ip: budgets.translateCharsPerIp, tts_ip: budgets.ttsCharsPerIp },
+    },
+    log,
+    { required: options.storeRequired },
+  );
+  const asr = createAsrRelay({
+    config,
+    catalog,
+    connectsPerClient: asrConnects,
+    connectsPerIp: asrConnectsPerIp,
+    log,
+    openUpstream: options.openUpstream,
+    audit: (reason, ipFingerprint) => persistence.record(`asr_${reason}`, ipFingerprint),
+  });
   const tag = (ip: string) => fingerprint(config.tokenSecret, ip);
 
   const sweep = setInterval(() => {
@@ -56,6 +88,13 @@ export function createApp(config: Config, options: AppOptions = {}): { server: S
         status = 204;
         return;
       }
+      if (req.method === "GET" && req.url === "/readyz") {
+        // Readiness for deploys and monitors: configuration loaded and persistence reachable. /healthz stays liveness.
+        const ok = await persistence.ready();
+        sendJson(res, ok ? 200 : 503, { status: ok ? "ready" : "database_unavailable" });
+        status = res.statusCode;
+        return;
+      }
       await handle(req, res);
       status = res.statusCode;
     } catch (error) {
@@ -66,8 +105,11 @@ export function createApp(config: Config, options: AppOptions = {}): { server: S
       const fields: Record<string, unknown> = { method: req.method, path, status, ms: Math.round(performance.now() - started) };
       // Security events carry a keyed address fingerprint so abuse can be traced without logging addresses.
       const security = status === 401 || status === 403 || status === 413 || status === 429;
-      if (security) fields.ip = tag(clientIp(req, config.trustProxyHops));
-      if (path !== "/healthz") log(security ? "warn" : "info", "request", fields);
+      if (security) {
+        fields.ip = tag(clientIp(req, config.trustProxyHops));
+        persistence.record(`http_${status}`, fields.ip as string);
+      }
+      if (path !== "/healthz" && path !== "/readyz") log(security ? "warn" : "info", "request", fields);
     }
   });
   server.headersTimeout = 15_000;
@@ -87,12 +129,17 @@ export function createApp(config: Config, options: AppOptions = {}): { server: S
 
   return {
     server,
-    close: () =>
-      new Promise<void>((resolve) => {
-        clearInterval(sweep);
-        asr.close();
-        server.close(() => resolve());
-        server.closeAllConnections();
-      }),
+    init: () => persistence.restore(),
+    // Graceful: stop accepting, let in-flight requests finish (bounded), end live speech sessions, flush budgets.
+    close: async () => {
+      clearInterval(sweep);
+      asr.close();
+      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+      server.closeIdleConnections();
+      const cut = setTimeout(() => server.closeAllConnections(), DRAIN_MS);
+      await closed;
+      clearTimeout(cut);
+      await persistence.close();
+    },
   };
 }

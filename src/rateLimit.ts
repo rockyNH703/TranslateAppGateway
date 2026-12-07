@@ -65,6 +65,19 @@ export class Budget {
   expired(now = Date.now()): boolean {
     return now - this.#windowStart >= this.windowMs;
   }
+
+  /** The current window, for persisting across restarts. */
+  state(): { windowStart: number; used: number } {
+    return { windowStart: this.#windowStart, used: this.#used };
+  }
+
+  /** Resumes a persisted window if it has not ended; a stale or bad row is ignored. */
+  restore(windowStart: number, used: number, now = Date.now()): void {
+    if (!Number.isFinite(windowStart) || !Number.isFinite(used) || used < 0) return;
+    if (windowStart > now || now - windowStart >= this.windowMs) return;
+    this.#windowStart = windowStart;
+    this.#used = used;
+  }
 }
 
 /** A Budget per key, e.g. provider characters per IP per hour. shortcut: in-memory per process, like RateLimiter. */
@@ -72,20 +85,42 @@ export class KeyedBudget {
   readonly limit: number;
   readonly windowMs: number;
   #budgets = new Map<string, Budget>();
+  #dirty = new Set<string>();
 
   constructor(limit: number, windowMs = 3_600_000) {
     this.limit = limit;
     this.windowMs = windowMs;
   }
 
-  /** Reserves `amount` for `key`. Returns 0 when allowed, otherwise the seconds until that key's window resets. */
-  spend(key: string, amount: number, now = Date.now()): number {
+  #get(key: string, now: number): Budget {
     let budget = this.#budgets.get(key);
     if (!budget) {
       budget = new Budget(this.limit, this.windowMs, now);
       this.#budgets.set(key, budget);
     }
-    return budget.spend(amount, now);
+    return budget;
+  }
+
+  /** Reserves `amount` for `key`. Returns 0 when allowed, otherwise the seconds until that key's window resets. */
+  spend(key: string, amount: number, now = Date.now()): number {
+    this.#dirty.add(key);
+    return this.#get(key, now).spend(amount, now);
+  }
+
+  /** Keys spent from since the last call, with their windows (only these need persisting). */
+  takeDirty(): Array<{ key: string; windowStart: number; used: number }> {
+    const rows = [...this.#dirty].flatMap((key) => {
+      const budget = this.#budgets.get(key);
+      return budget ? [{ key, ...budget.state() }] : [];
+    });
+    this.#dirty.clear();
+    return rows;
+  }
+
+  /** Resumes a persisted window for `key` (ignored when it has ended). */
+  restore(key: string, windowStart: number, used: number, now = Date.now()): void {
+    if (now - windowStart >= this.windowMs) return;
+    this.#get(key, now).restore(windowStart, used, now);
   }
 
   /** Drops keys whose window has ended (called periodically to bound memory). */

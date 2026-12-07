@@ -25,6 +25,8 @@ export interface Config {
   ollalinkKey: string;
   tokenSecret: Buffer;
   tokenTtlSeconds: number;
+  /** Postgres for budgets that survive restarts and audit counts; null = in-memory only (dev, tests). */
+  databaseUrl: string | null;
   allowedOrigins: Set<string>;
   /** Reverse proxies in front of the gateway that append to X-Forwarded-For (0 = use the socket address). */
   trustProxyHops: number;
@@ -42,9 +44,14 @@ function int(env: Env, name: string, fallback: number, min: number, max: number)
   return value;
 }
 
+/** A secret from NAME, or from the file named by NAME_FILE (container secrets). Messages never contain the value. */
+function secret(env: Env, name: string): string {
+  const file = env[`${name}_FILE`]?.trim();
+  return (file ? readFileSync(file, "utf8") : env[name] ?? "").trim();
+}
+
 function partnerKey(env: Env): string {
-  const file = env.OLLALINK_API_KEY_FILE?.trim();
-  const key = (file ? readFileSync(file, "utf8") : env.OLLALINK_API_KEY ?? "").trim();
+  const key = secret(env, "OLLALINK_API_KEY");
   if (!key) throw new Error("OLLALINK_API_KEY (or OLLALINK_API_KEY_FILE) is required");
   return key;
 }
@@ -65,8 +72,9 @@ function upstreamUrl(env: Env, name: string, fallback: string, secure: "https:" 
 
 /** Reads and validates all configuration once at startup; a bad value stops the process with a clear message. */
 export function loadConfig(env: Env = process.env): Config {
-  const secret = env.GATEWAY_TOKEN_SECRET?.trim() ?? "";
-  if (secret.length < 32) throw new Error("GATEWAY_TOKEN_SECRET must be at least 32 characters");
+  const tokenSecret = secret(env, "GATEWAY_TOKEN_SECRET");
+  if (tokenSecret.length < 32) throw new Error("GATEWAY_TOKEN_SECRET (or GATEWAY_TOKEN_SECRET_FILE) must be at least 32 characters");
+  const databaseUrl = secret(env, "DATABASE_URL");
   const origins = (env.ALLOWED_ORIGINS ?? "http://localhost:5173,http://localhost:4173,tauri://localhost,http://tauri.localhost")
     .split(",")
     .map((o) => o.trim())
@@ -75,7 +83,8 @@ export function loadConfig(env: Env = process.env): Config {
     port: int(env, "PORT", 8787, 0, 65535),
     host: env.HOST?.trim() || "0.0.0.0",
     ollalinkKey: partnerKey(env),
-    tokenSecret: Buffer.from(secret, "utf8"),
+    tokenSecret: Buffer.from(tokenSecret, "utf8"),
+    databaseUrl: databaseUrl || null,
     tokenTtlSeconds: int(env, "TOKEN_TTL_SECONDS", 900, 60, 86_400),
     allowedOrigins: new Set(origins),
     trustProxyHops: int(env, "TRUST_PROXY_HOPS", env.TRUST_PROXY?.trim() === "true" ? 1 : 0, 0, 10),

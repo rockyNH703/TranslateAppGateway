@@ -15,10 +15,12 @@
     "test:live": "node scripts/live-test.ts"
   },
   "dependencies": {
+    "pg": "8.23.1",
     "ws": "8.23.1"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
+    "@types/pg": "8.23.1",
     "@types/ws": "8.18.2",
     "typescript": "~6.0.3",
     "vitest": "5.1.2"

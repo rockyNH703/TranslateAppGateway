@@ -1,5 +1,6 @@
 import { createApp, jsonLogger } from "./app.ts";
 import { loadConfig } from "./config.ts";
+import { createPgStore, type Store } from "./store.ts";
 
 let config;
 try {
@@ -18,9 +19,26 @@ for (const event of ["uncaughtException", "unhandledRejection"] as const) {
   });
 }
 
-const app = createApp(config);
+/** Connects to Postgres (a few tries while it starts); on failure the gateway still serves, in memory, and /readyz says 503. */
+async function connectStore(url: string): Promise<Store | null> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await createPgStore(url, jsonLogger);
+    } catch (error) {
+      if (attempt === 5) {
+        jsonLogger("error", "database unreachable at startup; serving with in-memory budgets", { error: (error as Error).message });
+        return null;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+    }
+  }
+}
+
+const store = config.databaseUrl ? await connectStore(config.databaseUrl) : null;
+const app = createApp(config, { store, storeRequired: Boolean(config.databaseUrl) });
+await app.init();
 app.server.listen(config.port, config.host, () => {
-  jsonLogger("info", "gateway listening", { host: config.host, port: config.port, origins: [...config.allowedOrigins] });
+  jsonLogger("info", "gateway listening", { host: config.host, port: config.port, persistence: store ? "postgres" : "memory", origins: [...config.allowedOrigins] });
 });
 
 const shutdown = (signal: string) => {

@@ -10,6 +10,13 @@ export interface Limits {
   asrIdleSeconds: number;
   asrMaxSeconds: number;
   asrAuthTimeoutMs: number;
+  asrConnectsPerIpPerMinute: number;
+  asrSocketsPerIp: number;
+  ttsPerIpPerMinute: number;
+  translateCharsPerHour: number;
+  ttsCharsPerHour: number;
+  translateCharsPerIpPerHour: number;
+  ttsCharsPerIpPerHour: number;
 }
 
 export interface Config {
@@ -19,7 +26,8 @@ export interface Config {
   tokenSecret: Buffer;
   tokenTtlSeconds: number;
   allowedOrigins: Set<string>;
-  trustProxy: boolean;
+  /** Reverse proxies in front of the gateway that append to X-Forwarded-For (0 = use the socket address). */
+  trustProxyHops: number;
   upstream: { ai: string; tts: string; asrHttp: string; asrWs: string };
   limits: Limits;
 }
@@ -41,6 +49,20 @@ function partnerKey(env: Env): string {
   return key;
 }
 
+/** Upstreams receive the partner key with every request, so they must use TLS unless a test explicitly allows otherwise. */
+function upstreamUrl(env: Env, name: string, fallback: string, secure: "https:" | "wss:"): string {
+  const value = env[name]?.trim() || fallback;
+  let protocol: string;
+  try {
+    protocol = new URL(value).protocol;
+  } catch {
+    throw new Error(`${name} must be a URL`);
+  }
+  const insecure = secure === "https:" ? "http:" : "ws:";
+  if (protocol === secure || (protocol === insecure && env.ALLOW_INSECURE_UPSTREAM?.trim() === "true")) return value;
+  throw new Error(`${name} must use ${secure.slice(0, -1)}:// because the partner key travels with every request`);
+}
+
 /** Reads and validates all configuration once at startup; a bad value stops the process with a clear message. */
 export function loadConfig(env: Env = process.env): Config {
   const secret = env.GATEWAY_TOKEN_SECRET?.trim() ?? "";
@@ -56,12 +78,12 @@ export function loadConfig(env: Env = process.env): Config {
     tokenSecret: Buffer.from(secret, "utf8"),
     tokenTtlSeconds: int(env, "TOKEN_TTL_SECONDS", 900, 60, 86_400),
     allowedOrigins: new Set(origins),
-    trustProxy: env.TRUST_PROXY?.trim() === "true",
+    trustProxyHops: int(env, "TRUST_PROXY_HOPS", env.TRUST_PROXY?.trim() === "true" ? 1 : 0, 0, 10),
     upstream: {
-      ai: env.OLLALINK_AI_URL?.trim() || "https://ai.ollalink.com",
-      tts: env.OLLALINK_TTS_URL?.trim() || "https://gpu-tts.ollalink.com",
-      asrHttp: env.OLLALINK_ASR_HTTP_URL?.trim() || "https://gpu-asr.ollalink.com",
-      asrWs: env.OLLALINK_ASR_WS_URL?.trim() || "wss://gpu-asr.ollalink.com/v1/audio/transcriptions/realtime",
+      ai: upstreamUrl(env, "OLLALINK_AI_URL", "https://ai.ollalink.com", "https:"),
+      tts: upstreamUrl(env, "OLLALINK_TTS_URL", "https://gpu-tts.ollalink.com", "https:"),
+      asrHttp: upstreamUrl(env, "OLLALINK_ASR_HTTP_URL", "https://gpu-asr.ollalink.com", "https:"),
+      asrWs: upstreamUrl(env, "OLLALINK_ASR_WS_URL", "wss://gpu-asr.ollalink.com/v1/audio/transcriptions/realtime", "wss:"),
     },
     limits: {
       sessionsPerIpPerMinute: int(env, "SESSIONS_PER_IP_PER_MINUTE", 10, 1, 10_000),
@@ -73,6 +95,16 @@ export function loadConfig(env: Env = process.env): Config {
       asrIdleSeconds: int(env, "ASR_IDLE_SECONDS", 20, 5, 600),
       asrMaxSeconds: int(env, "ASR_MAX_SECONDS", 600, 10, 7_200),
       asrAuthTimeoutMs: int(env, "ASR_AUTH_TIMEOUT_MS", 5000, 100, 60_000),
+      // client_id is chosen by the client, so per-IP limits and global budgets are the binding ones.
+      asrConnectsPerIpPerMinute: int(env, "ASR_CONNECTS_PER_IP_PER_MINUTE", 30, 1, 10_000),
+      asrSocketsPerIp: int(env, "ASR_SOCKETS_PER_IP", 4, 1, 1_000),
+      ttsPerIpPerMinute: int(env, "TTS_PER_IP_PER_MINUTE", 60, 1, 100_000),
+      // Provider spend ceilings for the whole gateway; tune to the OllaLink plan.
+      translateCharsPerHour: int(env, "TRANSLATE_CHARS_PER_HOUR", 2_000_000, 1, 1_000_000_000),
+      ttsCharsPerHour: int(env, "TTS_CHARS_PER_HOUR", 500_000, 1, 1_000_000_000),
+      // So one address cannot spend the whole global budget and lock everyone else out.
+      translateCharsPerIpPerHour: int(env, "TRANSLATE_CHARS_PER_IP_PER_HOUR", 100_000, 1, 1_000_000_000),
+      ttsCharsPerIpPerHour: int(env, "TTS_CHARS_PER_IP_PER_HOUR", 30_000, 1, 1_000_000_000),
     },
   };
 }

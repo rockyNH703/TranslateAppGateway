@@ -8,6 +8,7 @@ import { loadConfig } from "../src/config.ts";
 const KEY = "test-partner-key";
 const SECRET = "t".repeat(40);
 const seenKeys: Array<string | undefined> = [];
+const logs: Array<{ level: string; message: string; fields: Record<string, unknown> }> = [];
 
 // A stand-in for OllaLink's realtime endpoint, speaking the protocol verified against the real service.
 const provider = new WebSocketServer({ port: 0, host: "127.0.0.1" });
@@ -50,8 +51,10 @@ beforeAll(async () => {
     OLLALINK_ASR_HTTP_URL: "http://asr.test",
     OLLALINK_ASR_WS_URL: `ws://127.0.0.1:${(provider.address() as AddressInfo).port}`,
     ASR_AUTH_TIMEOUT_MS: "300",
+    ALLOW_INSECURE_UPSTREAM: "true",
+    ASR_SOCKETS_PER_IP: "3",
   });
-  app = createApp(config, { fetchImpl: fakeFetch, log: () => {} });
+  app = createApp(config, { fetchImpl: fakeFetch, log: (level, message, fields = {}) => logs.push({ level, message, fields }) });
   await new Promise<void>((resolve) => app.server.listen(0, "127.0.0.1", resolve));
   wsBase = `ws://127.0.0.1:${(app.server.address() as AddressInfo).port}/v1/asr/realtime`;
 });
@@ -135,5 +138,51 @@ describe("realtime ASR relay", () => {
     expect(c.ws.readyState).toBe(WebSocket.OPEN);
     c.ws.close(1000);
     await c.closed;
+  });
+
+  it("answers nothing but auth before authentication (GW-05)", async () => {
+    const c = connect(wsBase, ["verba.v1"]);
+    await c.opened;
+    c.ws.send(JSON.stringify({ type: "language", language: "en" }));
+    expect(await c.waitFor("error")).toMatchObject({ code: "unauthorized" });
+    c.ws.send(JSON.stringify({ type: "auth", token: newToken() }));
+    await c.waitFor("ready");
+    c.ws.close(1000);
+    await c.closed;
+  });
+
+  it("caps open sockets per IP even with a new client_id for each (GW-02, GW-05)", async () => {
+    const open = [];
+    for (let i = 0; i < 3; i++) {
+      const c = connect(wsBase, ["verba.v1", `bearer.${newToken()}`]);
+      await c.opened;
+      await c.waitFor("ready");
+      open.push(c);
+    }
+    const extra = connect(wsBase, ["verba.v1", `bearer.${newToken()}`]);
+    await expect(extra.opened).rejects.toThrow();
+    for (const c of open) {
+      c.ws.close(1000);
+      await c.closed;
+    }
+  });
+
+  it("drops audio sent faster than real time (GW-06)", async () => {
+    const seen = logs.length;
+    const c = connect(wsBase, ["verba.v1", `bearer.${newToken()}`]);
+    await c.opened;
+    await c.waitFor("ready");
+    for (let i = 0; i < 12; i++) c.ws.send(new Uint8Array(32_000));
+    await new Promise((r) => setTimeout(r, 100));
+    c.ws.close(1000);
+    await c.closed;
+    const end = Date.now() + 2000;
+    let entry: (typeof logs)[number] | undefined;
+    while (!entry && Date.now() < end) {
+      // Other tests' sessions may also end in this window; only this one floods.
+      entry = logs.slice(seen).find((l) => l.message === "asr session end" && Number(l.fields.dropped) > 0);
+      if (!entry) await new Promise((r) => setTimeout(r, 20));
+    }
+    expect(entry?.fields.dropped).toBeGreaterThan(0);
   });
 });

@@ -5,7 +5,7 @@ import { type Catalog, normalizeCode } from "./catalog.ts";
 import type { Config } from "./config.ts";
 import { badRequest, errorBody, HttpError } from "./errors.ts";
 import { clientIp, readJson, sendJson } from "./http.ts";
-import type { RateLimiter } from "./rateLimit.ts";
+import type { Budget, KeyedBudget, RateLimiter } from "./rateLimit.ts";
 import type { Logger, Upstream } from "./upstream.ts";
 
 export interface Limiters {
@@ -13,6 +13,14 @@ export interface Limiters {
   requestsPerIp: RateLimiter;
   requestsPerClient: RateLimiter;
   ttsPerClient: RateLimiter;
+  ttsPerIp: RateLimiter;
+}
+
+export interface Budgets {
+  translateChars: Budget;
+  ttsChars: Budget;
+  translateCharsPerIp: KeyedBudget;
+  ttsCharsPerIp: KeyedBudget;
 }
 
 interface Deps {
@@ -20,6 +28,7 @@ interface Deps {
   catalog: Catalog;
   upstream: Upstream;
   limiters: Limiters;
+  budgets: Budgets;
   log: Logger;
 }
 
@@ -42,7 +51,21 @@ function limit(limiter: RateLimiter, key: string): void {
   if (wait > 0) throw new HttpError(429, "rate_limited", "Too many requests. Slow down and retry.", wait);
 }
 
-export function createRoutes({ config, catalog, upstream, limiters, log }: Deps) {
+export function createRoutes({ config, catalog, upstream, limiters, budgets, log }: Deps) {
+  /** Global provider-spend ceiling: once spent, answer busy instead of calling the provider. */
+  function spend(budget: Budget, amount: number, name: string): void {
+    const wait = budget.spend(amount);
+    if (wait === 0) return;
+    log("warn", "budget exhausted", { budget: name, retry_after: wait });
+    throw new HttpError(503, "busy", "The service is at its usage limit. Try again later.", wait);
+  }
+
+  /** Per-address share of the provider budget: a 429 for that address only. */
+  function spendPerIp(budget: KeyedBudget, ip: string, amount: number): void {
+    const wait = budget.spend(ip, amount);
+    if (wait > 0) throw new HttpError(429, "rate_limited", "Usage limit reached for now. Try again later.", wait);
+  }
+
   function authenticate(req: IncomingMessage): TokenClaims {
     const token = bearerToken(req.headers.authorization);
     if (!token) throw new HttpError(401, "unauthorized", "Send Authorization: Bearer <token> from POST /v1/session.");
@@ -59,7 +82,7 @@ export function createRoutes({ config, catalog, upstream, limiters, log }: Deps)
   }
 
   async function session(req: IncomingMessage, res: ServerResponse) {
-    limit(limiters.sessionsPerIp, clientIp(req, config.trustProxy));
+    limit(limiters.sessionsPerIp, clientIp(req, config.trustProxyHops));
     const body = await readJson(req, 4096);
     if (typeof body.client_id !== "string" || !UUID.test(body.client_id)) throw badRequest("`client_id` must be a UUID.");
     if (!PLATFORMS.includes(body.platform as Platform)) throw badRequest(`\`platform\` must be one of: ${PLATFORMS.join(", ")}.`);
@@ -83,7 +106,7 @@ export function createRoutes({ config, catalog, upstream, limiters, log }: Deps)
     return language.code;
   }
 
-  async function translate(req: IncomingMessage, res: ServerResponse) {
+  async function translate(req: IncomingMessage, res: ServerResponse, ip: string) {
     const body = await readJson(req, 32 * 1024);
     const input = text(body.text, "text", 5000);
     const target = await translateCode(text(body.target, "target", 20), "target");
@@ -91,6 +114,8 @@ export function createRoutes({ config, catalog, upstream, limiters, log }: Deps)
     const source = sourceRaw && sourceRaw !== "auto" ? await translateCode(sourceRaw, "source") : undefined;
     const stream = (req.headers.accept ?? "").includes("text/event-stream");
     const upstreamBody = { text: input, target, ...(source ? { source } : {}), ...(stream ? { stream: true } : {}) };
+    spendPerIp(budgets.translateCharsPerIp, ip, input.length);
+    spend(budgets.translateChars, input.length, "translate");
     const signal = clientAbort(res);
     const url = `${config.upstream.ai}/v1/translate`;
 
@@ -135,7 +160,8 @@ export function createRoutes({ config, catalog, upstream, limiters, log }: Deps)
     sendJson(res, 200, { data: code ? all.filter((v) => v.languages.includes(code)) : all });
   }
 
-  async function tts(req: IncomingMessage, res: ServerResponse, claims: TokenClaims) {
+  async function tts(req: IncomingMessage, res: ServerResponse, claims: TokenClaims, ip: string) {
+    limit(limiters.ttsPerIp, ip);
     limit(limiters.ttsPerClient, claims.sub);
     const body = await readJson(req, 32 * 1024);
     const input = text(body.text, "text", 4000);
@@ -150,6 +176,8 @@ export function createRoutes({ config, catalog, upstream, limiters, log }: Deps)
     if (requestedVoice && !language.tts.voices.includes(requestedVoice)) {
       throw badRequest(`Voice "${requestedVoice}" does not speak ${language.name}. GET /v1/tts/voices?language=${language.code} lists the voices.`);
     }
+    spendPerIp(budgets.ttsCharsPerIp, ip, input.length);
+    spend(budgets.ttsChars, input.length, "tts");
     const voice = requestedVoice ?? language.tts.default_voice ?? "design";
     const design = voice === "design";
     const upstreamBody = { input, voice, ...(design ? { instructions: instructions ?? DESIGN_INSTRUCTIONS } : {}) };
@@ -175,24 +203,30 @@ export function createRoutes({ config, catalog, upstream, limiters, log }: Deps)
   }
 
   return async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const url = new URL(req.url ?? "/", "http://gateway.local");
+    let url: URL;
+    try {
+      url = new URL(req.url ?? "/", "http://gateway.local");
+    } catch {
+      throw badRequest("Malformed request target.");
+    }
     const route = `${req.method} ${url.pathname}`;
     if (route === "GET /healthz") return sendJson(res, 200, { status: "ok" });
     if (route === "POST /v1/session") return session(req, res);
     if (!url.pathname.startsWith("/v1/")) throw new HttpError(404, "not_found", "No such route.");
 
     const claims = authenticate(req);
-    limit(limiters.requestsPerIp, clientIp(req, config.trustProxy));
+    const ip = clientIp(req, config.trustProxyHops);
+    limit(limiters.requestsPerIp, ip);
     limit(limiters.requestsPerClient, claims.sub);
     switch (route) {
       case "GET /v1/languages":
         return sendJson(res, 200, { data: await catalog.languages() });
       case "POST /v1/translate":
-        return translate(req, res);
+        return translate(req, res, ip);
       case "GET /v1/tts/voices":
         return voices(url, res);
       case "POST /v1/tts":
-        return tts(req, res, claims);
+        return tts(req, res, claims, ip);
       default:
         throw new HttpError(404, "not_found", "No such route.");
     }

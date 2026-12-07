@@ -5,6 +5,7 @@ import { ASR_CLOSE, ASR_LIMITS, type AsrServerMessage } from "../contract/api.ts
 import { type TokenClaims, verifyToken } from "./auth.ts";
 import type { Catalog } from "./catalog.ts";
 import type { Config } from "./config.ts";
+import { clientIp, fingerprint } from "./http.ts";
 import type { RateLimiter } from "./rateLimit.ts";
 import type { Logger } from "./upstream.ts";
 
@@ -14,6 +15,7 @@ interface Deps {
   config: Config;
   catalog: Catalog;
   connectsPerClient: RateLimiter;
+  connectsPerIp: RateLimiter;
   log: Logger;
   openUpstream?: OpenUpstream;
 }
@@ -21,6 +23,10 @@ interface Deps {
 const PATH = "/v1/asr/realtime";
 const MAX_PENDING_FRAMES = 30; // ~3 s of audio while the provider connects
 const MAX_UPSTREAM_BUFFER = 512 * 1024; // drop audio rather than fall behind real time
+// 16 kHz PCM16 is 32,000 B/s: accept up to 1.5x real time with a 5 s burst (the client queues up to 3 s while connecting).
+const AUDIO_BYTES_PER_SECOND = 48_000;
+const AUDIO_BURST_BYTES = 160_000;
+const UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
 
 const defaultOpenUpstream: OpenUpstream = (url, key) =>
   new WebSocket(url, { headers: { "X-NH-GPU-Key": key } } as unknown as string[]);
@@ -31,14 +37,16 @@ function reject(socket: Duplex, status: number, reason: string): void {
 }
 
 /** Realtime speech-to-text: authenticates the client, then relays PCM16 audio to OllaLink and normalised events back. */
-export function createAsrRelay({ config, catalog, connectsPerClient, log, openUpstream = defaultOpenUpstream }: Deps) {
+export function createAsrRelay({ config, catalog, connectsPerClient, connectsPerIp, log, openUpstream = defaultOpenUpstream }: Deps) {
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: 64 * 1024,
     handleProtocols: (protocols) => (protocols.has("verba.v1") ? "verba.v1" : false),
   });
   const perClient = new Map<string, number>();
+  const perIp = new Map<string, number>(); // open sockets, authenticated or not
   let active = 0;
+  const tag = (ip: string) => fingerprint(config.tokenSecret, ip);
 
   async function resolveLocale(language: string | null): Promise<string | null> {
     if (!language) return null;
@@ -48,7 +56,10 @@ export function createAsrRelay({ config, catalog, connectsPerClient, log, openUp
     return info.asr.locale;
   }
 
-  function run(client: ClientSocket, preAuth: TokenClaims | null, requestedLanguage: string | null): void {
+  function run(client: ClientSocket, preAuth: TokenClaims | null, requestedLanguage: string | null, ip: string): void {
+    perIp.set(ip, (perIp.get(ip) ?? 0) + 1);
+    // Without a listener, a protocol error (e.g. a frame over maxPayload) is an unhandled 'error' that kills the process.
+    client.on("error", (error) => log("warn", "asr client protocol error", { error: error.message, ip: tag(ip) }));
     const send = (message: AsrServerMessage) => {
       if (client.readyState === client.OPEN) client.send(JSON.stringify(message));
     };
@@ -66,6 +77,9 @@ export function createAsrRelay({ config, catalog, connectsPerClient, log, openUp
     let utterance = 1;
     let dropped = 0;
     let lastAudioAt = Date.now();
+    let audioAllowance = AUDIO_BURST_BYTES;
+    let audioCheckedAt = Date.now();
+    let providerOpenedAt = 0;
     const startedAt = Date.now();
     const pending: string[] = [];
     let counted = false;
@@ -78,6 +92,8 @@ export function createAsrRelay({ config, catalog, connectsPerClient, log, openUp
       const now = Date.now();
       if (claims && now - lastAudioAt > config.limits.asrIdleSeconds * 1000) {
         fail(ASR_CLOSE.normal, { type: "error", code: "idle_timeout", message: "No audio for a while; the session was closed." }, "idle");
+      } else if (claims && upstream && !upstreamReady && now - providerOpenedAt > UPSTREAM_CONNECT_TIMEOUT_MS) {
+        fail(ASR_CLOSE.upstream, { type: "error", code: "upstream_unavailable", message: "The speech service did not answer." }, "upstream_timeout");
       } else if (now - startedAt > config.limits.asrMaxSeconds * 1000) {
         fail(ASR_CLOSE.normal, { type: "error", code: "max_duration", message: "Maximum session length reached." }, "max_duration");
       }
@@ -93,8 +109,22 @@ export function createAsrRelay({ config, catalog, connectsPerClient, log, openUp
       if (upstream && upstreamReady && upstream.readyState === WebSocket.OPEN) upstream.send(JSON.stringify(payload));
     };
 
-    const forwardAudio = (base64: string) => {
+    /** Token bucket over audio bytes, so a client cannot push provider audio faster than real time. */
+    const withinRealtime = (bytes: number): boolean => {
+      const now = Date.now();
+      audioAllowance = Math.min(AUDIO_BURST_BYTES, audioAllowance + ((now - audioCheckedAt) / 1000) * AUDIO_BYTES_PER_SECOND);
+      audioCheckedAt = now;
+      if (audioAllowance < bytes) return false;
+      audioAllowance -= bytes;
+      return true;
+    };
+
+    const forwardAudio = (base64: string, bytes: number) => {
       if (!claims) return;
+      if (!withinRealtime(bytes)) {
+        dropped += 1;
+        return;
+      }
       lastAudioAt = Date.now();
       if (!upstreamReady) {
         if (pending.length >= MAX_PENDING_FRAMES) pending.shift();
@@ -108,8 +138,15 @@ export function createAsrRelay({ config, catalog, connectsPerClient, log, openUp
       upstreamSend({ type: "input_audio_buffer.append", audio: base64 });
     };
 
+    /** Never rejects: it runs detached, and an unhandled rejection would stop the process. */
     const setLanguage = async (language: string | null) => {
-      const locale = await resolveLocale(language);
+      let locale: string | null;
+      try {
+        locale = await resolveLocale(language);
+      } catch {
+        send({ type: "error", code: "upstream_unavailable", message: "Could not check the language; using auto-detect." });
+        return;
+      }
       if (language && !locale) {
         send({ type: "error", code: "unsupported_language", message: "Speech recognition does not support this language; using auto-detect." });
         return;
@@ -119,7 +156,15 @@ export function createAsrRelay({ config, catalog, connectsPerClient, log, openUp
     };
 
     const openProvider = () => {
-      upstream = openUpstream(config.upstream.asrWs, config.ollalinkKey);
+      // The client may have left while the language was resolving; opening now would leak a provider slot.
+      if (client.readyState !== client.OPEN) return;
+      try {
+        upstream = openUpstream(config.upstream.asrWs, config.ollalinkKey);
+      } catch (error) {
+        log("error", "asr provider connect failed", { error: (error as Error).message });
+        return fail(ASR_CLOSE.upstream, { type: "error", code: "upstream_unavailable", message: "The speech service is unavailable." }, "upstream_failed");
+      }
+      providerOpenedAt = Date.now();
       upstream.onmessage = (event) => {
         let message: Record<string, unknown>;
         try {
@@ -185,17 +230,17 @@ export function createAsrRelay({ config, catalog, connectsPerClient, log, openUp
       perClient.set(token.sub, (perClient.get(token.sub) ?? 0) + 1);
       lastAudioAt = Date.now();
       log("info", "asr session start", { platform: token.plt, active });
-      void setLanguage(requestedLanguage).then(openProvider, () => openProvider());
+      void setLanguage(requestedLanguage).then(openProvider);
     };
 
-    client.on("message", (data: RawData, isBinary: boolean) => {
+    const onMessage = (data: RawData, isBinary: boolean) => {
       if (isBinary) {
         const buffer = Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
         if (buffer.length === 0 || buffer.length > ASR_LIMITS.maxFrameBytes || buffer.length % 2 !== 0) {
           send({ type: "error", code: "bad_request", message: "Audio frames must be PCM16 (even length, at most 32000 bytes)." });
           return;
         }
-        forwardAudio(buffer.toString("base64"));
+        forwardAudio(buffer.toString("base64"), buffer.length);
         return;
       }
       let message: { type?: unknown; token?: unknown; audio?: unknown; language?: unknown };
@@ -203,6 +248,16 @@ export function createAsrRelay({ config, catalog, connectsPerClient, log, openUp
         message = JSON.parse(data.toString()) as typeof message;
       } catch {
         send({ type: "error", code: "bad_request", message: "Messages must be JSON or binary audio." });
+        return;
+      }
+      // `null`, numbers and arrays parse as JSON too; reading `.type` on null would throw.
+      if (!message || typeof message !== "object" || Array.isArray(message)) {
+        send({ type: "error", code: "bad_request", message: "Messages must be JSON objects." });
+        return;
+      }
+      // Before authentication only `auth` is processed: nothing else may reach the catalog or the provider.
+      if (!claims && message.type !== "auth") {
+        send({ type: "error", code: "unauthorized", message: "Send {\"type\":\"auth\"} first." });
         return;
       }
       switch (message.type) {
@@ -215,7 +270,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, log, openUp
           }
           return;
         case "audio":
-          if (typeof message.audio === "string" && message.audio.length <= Math.ceil(ASR_LIMITS.maxFrameBytes / 3) * 4) forwardAudio(message.audio);
+          if (typeof message.audio === "string" && message.audio.length <= Math.ceil(ASR_LIMITS.maxFrameBytes / 3) * 4) forwardAudio(message.audio, Math.floor((message.audio.length * 3) / 4));
           else send({ type: "error", code: "bad_request", message: "`audio` must be base64 PCM16, at most 32000 bytes." });
           return;
         case "commit":
@@ -227,11 +282,24 @@ export function createAsrRelay({ config, catalog, connectsPerClient, log, openUp
         default:
           send({ type: "error", code: "bad_request", message: "Unknown message type." });
       }
+    };
+
+    // A throw inside a socket listener escapes to the process; contain it to this session.
+    client.on("message", (data: RawData, isBinary: boolean) => {
+      try {
+        onMessage(data, isBinary);
+      } catch (error) {
+        log("error", "asr message handling failed", { error: (error as Error)?.message, ip: tag(ip) });
+        fail(ASR_CLOSE.upstream, { type: "error", code: "upstream_unavailable", message: "Something went wrong." }, "internal_error");
+      }
     });
 
     client.on("close", () => {
       clearTimeout(authTimer);
       clearInterval(watchdog);
+      const left = (perIp.get(ip) ?? 1) - 1;
+      if (left > 0) perIp.set(ip, left);
+      else perIp.delete(ip);
       if (upstream && upstream.readyState <= WebSocket.OPEN) upstream.close(1000);
       if (counted && claims) {
         active -= 1;
@@ -248,13 +316,19 @@ export function createAsrRelay({ config, catalog, connectsPerClient, log, openUp
   return {
     /** Handles the HTTP upgrade for the ASR route. Returns false for other paths. */
     upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): boolean {
-      const url = new URL(req.url ?? "/", "http://gateway.local");
+      const url = new URL(req.url ?? "/", "http://gateway.local"); // throws on a malformed target; the caller answers 400
       if (url.pathname !== PATH) return false;
-      const origin = req.headers.origin;
-      if (origin && !config.allowedOrigins.has(origin) && !origin.startsWith("file://")) {
-        reject(socket, 403, "Forbidden");
+      const ip = clientIp(req, config.trustProxyHops);
+      const refuse = (status: number, reason: string, why: string) => {
+        log("warn", "asr upgrade rejected", { reason: why, ip: tag(ip) });
+        reject(socket, status, reason);
         return true;
-      }
+      };
+      const origin = req.headers.origin;
+      if (origin && !config.allowedOrigins.has(origin) && !origin.startsWith("file://")) return refuse(403, "Forbidden", "origin");
+      // client_id is client-chosen, so the address is what bounds unauthenticated sockets and session churn.
+      if (connectsPerIp.take(ip) > 0) return refuse(429, "Too Many Requests", "rate_limited");
+      if ((perIp.get(ip) ?? 0) >= config.limits.asrSocketsPerIp) return refuse(429, "Too Many Requests", "socket_limit");
       const offered = String(req.headers["sec-websocket-protocol"] ?? "").split(",").map((p) => p.trim());
       const bearer = offered.find((p) => p.startsWith("bearer."))?.slice("bearer.".length) ?? null;
       let claims: TokenClaims | null = null;
@@ -262,12 +336,11 @@ export function createAsrRelay({ config, catalog, connectsPerClient, log, openUp
         try {
           claims = verifyToken(bearer, config.tokenSecret);
         } catch {
-          reject(socket, 401, "Unauthorized");
-          return true;
+          return refuse(401, "Unauthorized", "token");
         }
       }
       const language = url.searchParams.get("language");
-      wss.handleUpgrade(req, socket, head, (client) => run(client, claims, language));
+      wss.handleUpgrade(req, socket, head, (client) => run(client, claims, language, ip));
       return true;
     },
     close(): void {

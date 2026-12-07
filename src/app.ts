@@ -2,8 +2,8 @@ import { createServer, type Server } from "node:http";
 import { createAsrRelay, type OpenUpstream } from "./asr.ts";
 import { createCatalog } from "./catalog.ts";
 import type { Config } from "./config.ts";
-import { applyCors, sendError } from "./http.ts";
-import { RateLimiter } from "./rateLimit.ts";
+import { applyCors, clientIp, fingerprint, sendError } from "./http.ts";
+import { Budget, KeyedBudget, RateLimiter } from "./rateLimit.ts";
 import { createRoutes } from "./routes.ts";
 import { createUpstream, type Logger } from "./upstream.ts";
 
@@ -29,13 +29,22 @@ export function createApp(config: Config, options: AppOptions = {}): { server: S
     requestsPerIp: new RateLimiter(config.limits.requestsPerIpPerMinute),
     requestsPerClient: new RateLimiter(config.limits.requestsPerClientPerMinute),
     ttsPerClient: new RateLimiter(config.limits.ttsPerClientPerMinute),
+    ttsPerIp: new RateLimiter(config.limits.ttsPerIpPerMinute),
+  };
+  const budgets = {
+    translateChars: new Budget(config.limits.translateCharsPerHour),
+    ttsChars: new Budget(config.limits.ttsCharsPerHour),
+    translateCharsPerIp: new KeyedBudget(config.limits.translateCharsPerIpPerHour),
+    ttsCharsPerIp: new KeyedBudget(config.limits.ttsCharsPerIpPerHour),
   };
   const asrConnects = new RateLimiter(config.limits.asrConnectsPerClientPerMinute);
-  const handle = createRoutes({ config, catalog, upstream, limiters, log });
-  const asr = createAsrRelay({ config, catalog, connectsPerClient: asrConnects, log, openUpstream: options.openUpstream });
+  const asrConnectsPerIp = new RateLimiter(config.limits.asrConnectsPerIpPerMinute);
+  const handle = createRoutes({ config, catalog, upstream, limiters, budgets, log });
+  const asr = createAsrRelay({ config, catalog, connectsPerClient: asrConnects, connectsPerIp: asrConnectsPerIp, log, openUpstream: options.openUpstream });
+  const tag = (ip: string) => fingerprint(config.tokenSecret, ip);
 
   const sweep = setInterval(() => {
-    for (const limiter of [...Object.values(limiters), asrConnects]) limiter.sweep();
+    for (const limiter of [...Object.values(limiters), asrConnects, asrConnectsPerIp, budgets.translateCharsPerIp, budgets.ttsCharsPerIp]) limiter.sweep();
   }, 60_000);
   sweep.unref();
 
@@ -54,16 +63,26 @@ export function createApp(config: Config, options: AppOptions = {}): { server: S
       status = sendError(res, error);
     } finally {
       const path = (req.url ?? "/").split("?")[0];
-      if (path !== "/healthz") log("info", "request", { method: req.method, path, status, ms: Math.round(performance.now() - started) });
+      const fields: Record<string, unknown> = { method: req.method, path, status, ms: Math.round(performance.now() - started) };
+      // Security events carry a keyed address fingerprint so abuse can be traced without logging addresses.
+      const security = status === 401 || status === 403 || status === 413 || status === 429;
+      if (security) fields.ip = tag(clientIp(req, config.trustProxyHops));
+      if (path !== "/healthz") log(security ? "warn" : "info", "request", fields);
     }
   });
   server.headersTimeout = 15_000;
   server.requestTimeout = 120_000;
   server.on("upgrade", (req, socket, head) => {
-    if (!asr.upgrade(req, socket, head)) {
+    // This listener runs outside the request try/catch: a throw here would take the whole process down.
+    socket.on("error", () => socket.destroy());
+    try {
+      if (asr.upgrade(req, socket, head)) return;
       socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
-      socket.destroy();
+    } catch (error) {
+      log("warn", "bad upgrade request", { error: (error as Error)?.message, ip: tag(clientIp(req, config.trustProxyHops)) });
+      socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     }
+    socket.destroy();
   });
 
   return {

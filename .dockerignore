@@ -1,0 +1,6 @@
+.env
+.env.*
+!.env.example
+ollalink_apis.txt
+node_modules
+.git

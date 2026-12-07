@@ -34,6 +34,7 @@ const config = loadConfig({
   OLLALINK_ASR_HTTP_URL: "http://asr.test",
   ALLOWED_ORIGINS: "http://localhost:5173",
   SESSIONS_PER_IP_PER_MINUTE: "6",
+  ALLOW_INSECURE_UPSTREAM: "true",
 });
 const app = createApp(config, { fetchImpl: fakeFetch, log: () => {} });
 let base = "";

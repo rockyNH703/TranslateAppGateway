@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { errorBody, HttpError } from "./errors.ts";
 
@@ -65,11 +66,23 @@ export function applyCors(req: IncomingMessage, res: ServerResponse, allowed: Se
   return true;
 }
 
-export function clientIp(req: IncomingMessage, trustProxy: boolean): string {
-  if (trustProxy) {
-    const forwarded = req.headers["x-forwarded-for"];
-    const first = (Array.isArray(forwarded) ? forwarded[0] : forwarded)?.split(",")[0]?.trim();
-    if (first) return first;
+/**
+ * The caller's address. Behind `hops` trusted proxies, each appends the address it saw, so the entry `hops` from
+ * the right was written by our outermost proxy; everything to its left is client-controlled and ignored.
+ */
+export function clientIp(req: IncomingMessage, hops: number): string {
+  if (hops > 0) {
+    const header = req.headers["x-forwarded-for"];
+    const chain = (Array.isArray(header) ? header.join(",") : (header ?? ""))
+      .split(",")
+      .map((entry) => entry.trim())
+      .filter(Boolean);
+    if (chain.length >= hops) return chain[chain.length - hops];
   }
   return req.socket.remoteAddress ?? "unknown";
+}
+
+/** A short keyed hash for logs: correlates abuse from one address without storing the address itself. */
+export function fingerprint(secret: Buffer, value: string): string {
+  return createHmac("sha256", secret).update(value).digest("hex").slice(0, 12);
 }

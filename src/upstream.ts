@@ -29,11 +29,13 @@ async function providerMessage(response: Response): Promise<{ code?: string; mes
 
 /** Translates a provider failure into the gateway's error contract without leaking credentials or internals. */
 async function mapFailure(response: Response, log: Logger, url: string): Promise<HttpError> {
-  const { code, message } = await providerMessage(response);
+  const { code } = await providerMessage(response);
   const status = response.status;
   if (status === 400 || status === 422) {
-    if (code === "unsupported_language") return new HttpError(400, "unsupported_language", message ?? "Unsupported language.");
-    return new HttpError(400, "bad_request", message ?? "The provider rejected the request.");
+    // Fixed wording: provider messages can carry internal details.
+    if (code === "unsupported_language") return new HttpError(400, "unsupported_language", "This language is not supported.");
+    log("warn", "provider rejected a request", { url: new URL(url).host, status, code });
+    return new HttpError(400, "bad_request", "The request could not be processed.");
   }
   if (status === 413) return new HttpError(413, "payload_too_large", "The request is too large.");
   if (status === 429 || status === 503) {
@@ -61,6 +63,8 @@ export function createUpstream(key: string, log: Logger, fetchImpl: typeof fetch
         },
         body: hasBody ? JSON.stringify(request.body) : undefined,
         signal,
+        // A redirect would resend the partner key to wherever it points; the provider never redirects.
+        redirect: "error",
       });
     } catch (error) {
       if (timeout.aborted) throw new HttpError(504, "upstream_timeout", "The AI service took too long to answer.");

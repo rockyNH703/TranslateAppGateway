@@ -49,4 +49,17 @@ docker build -t translateapp-gateway .
 docker run -p 8787:8787 -e OLLALINK_API_KEY=... -e GATEWAY_TOKEN_SECRET=... -e ALLOWED_ORIGINS=https://your-web-app translateapp-gateway
 ```
 
-Set `TRUST_PROXY=true` behind a reverse proxy. WebSocket upgrades must be allowed on `/v1/asr/realtime`.
+Behind a reverse proxy set `TRUST_PROXY_HOPS` to the number of proxies that append to `X-Forwarded-For` (one TLS
+proxy = 1); the gateway then takes the address your proxy recorded, never the client-supplied left end. WebSocket upgrades must be allowed on `/v1/asr/realtime`.
+
+## Abuse and cost controls
+
+Anyone can mint a session (`client_id` is chosen by the client), so the limits that bind an attacker are per IP and
+global: per-IP rate limits on sessions, requests, TTS and ASR connects; at most `ASR_SOCKETS_PER_IP` open speech
+sockets per IP; audio accepted at up to 1.5x real time; and hourly provider budgets (`TRANSLATE_CHARS_PER_HOUR`,
+`TTS_CHARS_PER_HOUR`) after which the gateway answers `503 busy`. Each address also has its own hourly share
+(`TRANSLATE_CHARS_PER_IP_PER_HOUR`, `TTS_CHARS_PER_IP_PER_HOUR`, answered with 429), so one address cannot spend the
+global budget and lock everyone else out. A `budget exhausted` warning in the logs is the alert
+to act on. Rejected requests (401/403/413/429) are logged with a keyed fingerprint of the address, never the address.
+Strong per-device limits need platform attestation (Play Integrity, App Attest, reCAPTCHA Enterprise / App Check on
+web) before `/v1/session` issues a token: an owner decision for production.

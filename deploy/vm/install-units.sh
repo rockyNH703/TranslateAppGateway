@@ -11,10 +11,18 @@ for f in "$(dirname "$0")"/systemd/translateapp-*; do
   guard_name "${name%.*}"
   install -m 0644 "$f" "/etc/systemd/system/$name"
 done
+# The units call the scripts at a stable path; also needed before the first deploy (quick tunnel sync).
+install -d -m 0755 "$APP_DIR/bin"
+install -m 0755 "$(dirname "$0")"/*.sh "$APP_DIR/bin/"
 systemctl daemon-reload
 systemctl enable --now translateapp-backup.timer translateapp-healthcheck.timer
+# Release the lock first: the quick tunnel's start-up hook (tunnel-sync.sh) takes it.
+exec 9>&-
+# Named tunnel (stable name) when the owner has provided a token; otherwise the quick tunnel (D-021).
 if [ -s /etc/translateapp/cloudflared.env ]; then
+  systemctl disable --now translateapp-quicktunnel.service 2>/dev/null || true
   systemctl enable --now translateapp-cloudflared.service
 else
-  log "tunnel not started: put TUNNEL_TOKEN=... in /etc/translateapp/cloudflared.env (0600) first"
+  systemctl enable --now translateapp-quicktunnel.service
+  log "quick tunnel up; public address: $(cat /opt/translateapp/PUBLIC_URL 2>/dev/null || echo 'see journalctl -u translateapp-quicktunnel')"
 fi

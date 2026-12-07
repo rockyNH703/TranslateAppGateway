@@ -1,0 +1,30 @@
+# TranslateApp's own Cloudflare QUICK tunnel (D-021: the default *.trycloudflare.com name, no account or token).
+# Separate from cloudflared.service (ayur.namahos.com) and netsecai-cloudflared.service; never `cloudflared service
+# install`. The public name changes on every start; tunnel-sync.sh points the edge and gateway at it.
+# Use translateapp-cloudflared.service (token, stable name) instead once a named tunnel exists.
+[Unit]
+Description=TranslateApp Cloudflare quick tunnel
+After=network-online.target docker.service
+Wants=network-online.target
+Conflicts=translateapp-cloudflared.service
+
+[Service]
+ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel --metrics 127.0.0.1:20251 --url http://127.0.0.1:4800
+# "+" runs the sync as root (it manages TranslateApp containers); "-" keeps the tunnel up if the sync fails
+# (the health-check timer then alerts).
+ExecStartPost=-+/opt/translateapp/bin/tunnel-sync.sh prod
+TimeoutStartSec=240
+Restart=on-failure
+RestartSec=10
+DynamicUser=yes
+MemoryMax=96M
+CPUQuota=25%
+OOMScoreAdjust=500
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

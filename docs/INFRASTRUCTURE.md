@@ -115,6 +115,8 @@ npm shortcuts in the gateway repo: `npm run deploy:translate` (= push.sh prod; t
 `restore:translate -- <dump>`, `backups:pull:translate`, `validate:deploy` (the VM ones run `/opt/translateapp/bin/*.sh`
 over SSH, which exists after the first deploy; before that run the scripts from the release dir).
 Staging: same with `staging` (project `translateapp-staging`, port 4801, `/v1` reachable without Cloudflare).
+Staging has no tunnel or tunnel-sync: write `PUBLIC_HOST=staging.invalid` (any valid name) into
+`/etc/translateapp-staging/deploy.conf` by hand; the drill sends that Host header.
 **Staging drill** (owner approval, one session under the lock): set `TRANSLATE_CHARS_PER_HOUR=40` in
 `/etc/translateapp-staging/gateway.env`, upload two releases with `push.sh staging`, then on the VM
 `deploy/vm/drill.sh staging <A> <B>`: (a) DB selfcheck, (b) DB down → API 200 + `/readyz` 503 → recovers, (c) spend

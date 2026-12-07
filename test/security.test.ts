@@ -213,18 +213,25 @@ describe("gateway security hardening", () => {
       expect(body).toContain("upstream_unavailable");
       expect(body.length).toBeLessThan(1000);
     });
+
+    it("refuses an oversized event even when it arrives complete (SEC-GW-029)", async () => {
+      const body = await streamed(events(`data: {"delta": "${"a".repeat(300_000)}"}`));
+      expect(body).toContain("upstream_unavailable");
+      expect(body.length).toBeLessThan(1000);
+    });
   });
 
-  it("returns only language codes for source and target (SEC-GW-025)", async () => {
-    translateBody = { translation: "Hola", source: "internal shard gpu-3 OOM", target: "es; node 7", numbers_verified: true, characters: 2 };
-    const res = await post("/v1/translate", await session(), { text: "Hi", target: "es" });
-    translateBody = null;
-    expect(await res.json()).toEqual({ translation: "Hola", source: null, target: "es", numbers_verified: true, characters: 2 });
-    // Real BCP-47 codes, mixed case included, still pass.
-    translateBody = { translation: "Olá", source: "zh-Hans", target: "pt-BR", numbers_verified: true, characters: 2 };
-    const mixed = await post("/v1/translate", await session(), { text: "Hi", target: "es" });
-    translateBody = null;
-    expect(await mixed.json()).toMatchObject({ source: "zh-Hans", target: "pt-BR" });
+  it("returns only catalog languages as source and target (SEC-GW-025, SEC-GW-030)", async () => {
+    const token = await session();
+    const reply = async (source: unknown, target: unknown) => {
+      translateBody = { translation: "Hola", source, target, numbers_verified: true, characters: 2 };
+      const res = await post("/v1/translate", token, { text: "Hi", target: "es" });
+      translateBody = null;
+      return (await res.json()) as { source: unknown; target: unknown };
+    };
+    expect(await reply("internal shard gpu-3 OOM", "es; node 7")).toMatchObject({ source: null, target: "es" });
+    expect(await reply("oom-shard-gpu3x", "zz")).toMatchObject({ source: null, target: "es" }); // code-shaped, not a catalog language
+    expect(await reply("EN-us", "ES-419")).toMatchObject({ source: "en", target: "es" }); // regional and mixed case -> catalog code
   });
 
   it("does not pass provider error details to clients and never follows upstream redirects (GW-07, GW-08)", async () => {

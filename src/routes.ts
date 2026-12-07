@@ -36,16 +36,29 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const DESIGN_INSTRUCTIONS = "A calm, clear, natural speaking voice.";
 const STREAM_ERROR = `event: error\ndata: ${JSON.stringify(errorBody("upstream_unavailable", "The translation stream was interrupted."))}`;
 
-const LANGUAGE_CODE = /^[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,2}$/i;
 const MAX_STREAM_EVENT_CHARS = 256 * 1024; // far above any real delta or final result
-const languageCode = (value: unknown): string | null => (typeof value === "string" && LANGUAGE_CODE.test(value) ? value : null);
 
-/** The contract's TranslateResponse, built only from known provider fields (codes must look like language codes). */
-function translateResult(data: Record<string, unknown>, translation: string, target: string, inputLength: number): TranslateResponse {
+/** What a TranslateResponse needs besides the provider's answer. */
+interface ResultContext {
+  target: string;
+  inputLength: number;
+  /** Catalog codes of translation languages: the only values allowed in `source` and `target`. */
+  codes: ReadonlySet<string>;
+}
+
+/** A provider language code as the catalog's code, or null when it is not a language the gateway knows. */
+function catalogCode(value: unknown, codes: ReadonlySet<string>): string | null {
+  if (typeof value !== "string") return null;
+  const code = normalizeCode(value);
+  return codes.has(code) ? code : null;
+}
+
+/** The contract's TranslateResponse, built only from known provider fields; codes must be catalog languages. */
+function translateResult(data: Record<string, unknown>, translation: string, { target, inputLength, codes }: ResultContext): TranslateResponse {
   return {
     translation,
-    source: languageCode(data.source),
-    target: languageCode(data.target) ?? target,
+    source: catalogCode(data.source, codes),
+    target: catalogCode(data.target, codes) ?? target,
     numbers_verified: data.numbers_verified === true,
     characters: typeof data.characters === "number" ? data.characters : inputLength,
   };
@@ -56,7 +69,8 @@ function translateResult(data: Record<string, unknown>, translation: string, tar
  * the gateway's fixed error event, and anything else (comments, unknown events, non-JSON) is dropped, so provider text
  * never reaches clients. Returns null to drop.
  */
-function cleanEvent(block: string, target: string, inputLength: number): string | null {
+function cleanEvent(block: string, context: ResultContext): string | null {
+  if (block.length > MAX_STREAM_EVENT_CHARS) return STREAM_ERROR; // a complete event can arrive in one network chunk
   const lines = block.split("\n");
   // Per the SSE spec the last `event:` line names the event.
   const event = lines.filter((line) => line.startsWith("event:")).at(-1)?.slice(6).trim().toLowerCase();
@@ -75,7 +89,7 @@ function cleanEvent(block: string, target: string, inputLength: number): string 
   const fields = data as Record<string, unknown>;
   if (typeof fields.delta === "string") return `data: ${JSON.stringify({ delta: fields.delta })}`;
   if (fields.done === true && typeof fields.translation === "string") {
-    return `data: ${JSON.stringify({ done: true, ...translateResult(fields, fields.translation, target, inputLength) })}`;
+    return `data: ${JSON.stringify({ done: true, ...translateResult(fields, fields.translation, context) })}`;
   }
   return "error" in fields || fields.type === "error" ? STREAM_ERROR : null;
 }
@@ -161,6 +175,8 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, log
     const upstreamBody = { text: input, target, ...(source ? { source } : {}), ...(stream ? { stream: true } : {}) };
     spendPerIp(budgets.translateCharsPerIp, ip, input.length);
     spend(budgets.translateChars, input.length, "translate");
+    const codes = new Set((await catalog.languages()).filter((l) => l.translate).map((l) => l.code)); // cached catalog
+    const context: ResultContext = { target, inputLength: input.length, codes };
     const signal = clientAbort(res);
     const url = `${config.upstream.ai}/v1/translate`;
 
@@ -180,7 +196,7 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, log
         let ended = false; // a done or error event has been sent; later provider events are ignored
         const forward = (block: string) => {
           if (ended) return;
-          const event = cleanEvent(block, target, input.length);
+          const event = cleanEvent(block, context);
           if (!event) return;
           ended = event === STREAM_ERROR || event.startsWith('data: {"done":true');
           res.write(`${event}\n\n`);
@@ -212,7 +228,7 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, log
 
     const data = (await upstream.json(url, { body: upstreamBody, signal })) as Record<string, unknown>;
     if (typeof data.translation !== "string") throw new HttpError(502, "upstream_unavailable", "The AI service sent an unexpected answer.");
-    sendJson(res, 200, translateResult(data, data.translation, target, input.length));
+    sendJson(res, 200, translateResult(data, data.translation, context));
   }
 
   async function voices(url: URL, res: ServerResponse) {

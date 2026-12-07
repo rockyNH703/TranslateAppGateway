@@ -107,8 +107,18 @@ Host firewall is off today (ufw inactive); everything except SSH binds loopback,
 3. From the workstation: `PUBLIC_HOST=translate.namahos.com deploy/vm/push.sh prod` (packs committed code, builds the web
 app, uploads, runs `deploy.sh`: lock → backup window / disk (≥ 5.5e9 B) / memory / port checks → snapshot → build image
 (nice) → DB backup → switch `.env` → `up -d` → wait for `/healthz` + `/readyz` → auto-rollback on failure → prune old
-TranslateApp releases → compare snapshot). 4. First time: `deploy/vm/install-units.sh prod` (timers, tunnel).
+TranslateApp releases → compare snapshot). After health, `node src/selfcheck.ts` runs inside the gateway against the real
+database; a failure rolls back too. 4. First time: `deploy/vm/install-units.sh prod` (timers, tunnel).
+npm shortcuts in the gateway repo: `npm run deploy:translate` (= push.sh prod; needs `PUBLIC_HOST`),
+`deploy:translate:staging`, `preflight:translate`, `status:translate`, `rollback:translate`, `backup:translate`,
+`restore:translate -- <dump>`, `backups:pull:translate`, `validate:deploy` (the VM ones run `/opt/translateapp/bin/*.sh`
+over SSH, which exists after the first deploy; before that run the scripts from the release dir).
 Staging: same with `staging` (project `translateapp-staging`, port 4801, `/v1` reachable without Cloudflare).
+**Staging drill** (owner approval, one session under the lock): set `TRANSLATE_CHARS_PER_HOUR=40` in
+`/etc/translateapp-staging/gateway.env`, upload two releases with `push.sh staging`, then on the VM
+`deploy/vm/drill.sh staging <A> <B>`: (a) DB selfcheck, (b) DB down → API 200 + `/readyz` 503 → recovers, (c) spend
+survives a gateway restart (503), (d) 413 / unknown Host / CF header, (e) backup + restore check, (f) deploy B → rollback
+to A → forward, (g) other apps unchanged. Tear down afterwards with an explicit `-p translateapp-staging`.
 
 ## 13. Rollback
 `deploy/vm/rollback.sh prod` restores `.env.previous` (previous image and web files are kept) and re-verifies health.
@@ -118,7 +128,9 @@ Staging: same with `staging` (project `translateapp-staging`, port 4801, `/v1` r
 Nightly `translateapp-backup.timer` → `backup.sh prod` (`pg_dump -Fc`, verified with `pg_restore --list`, 7 days,
 disk-floor guarded); also before every deploy. Restore test: `restore.sh prod <dump>` restores into a throwaway
 network-less container and prints table row counts. Real restore: `restore.sh prod <dump> --apply` (backs up first).
-Secrets are not in the dumps; keep an offline copy of `/etc/translateapp/secrets` (owner). Off-VM copies: owner (B-17).
+Secrets are not in the dumps; keep an offline copy of `/etc/translateapp/secrets` (owner). Off-VM copies: run
+`npm run backups:pull:translate` (pull-backups.sh) on the workstation: newest dumps to `F:/translateapp-backups/<project>`,
+SHA-256 verified.
 
 ## 15. Monitoring and logging
 `translateapp-healthcheck.timer` every minute: edge `/healthz` + `/readyz`, container health, disk floor → journal
@@ -145,7 +157,7 @@ no-referrer, Permissions-Policy; hardened containers (see 4); CI: tests, npm aud
 `curl -s -H 'Host: translate.namahos.com' http://127.0.0.1:4800/healthz` · `.../readyz` · `deploy/vm/status.sh prod` ·
 `deploy/vm/preflight.sh prod` · `systemctl list-timers 'translateapp-*'` · public: `curl -sI https://translate.namahos.com/healthz`.
 
-## 19. Resources and capacity (measured 2026-12-07 09:26 UTC)
+## 19. Resources and capacity (measured 2026-12-07 09:26 UTC; disk re-read 6.83e9 B free at ~11:50 UTC)
 RAM 1.9 GB available of 3.9 GB, swap 205 MB used; disk 6.4 GB free (87% used); load 0.14. TranslateApp expected ~250 MB
 RAM (hard caps ~600 MB) and < 1 GB disk. Deploys refuse below 5.5e9 bytes free (NetSec needs 5e9).
 
@@ -153,3 +165,6 @@ RAM (hard caps ~600 MB) and < 1 GB disk. Deploys refuse below 5.5e9 bytes free (
 Single gateway instance (limits in memory per process); no off-VM backups yet (B-17); alert destination (B-16); host
 firewall off (B-18); anonymous sessions without attestation (B-10); spend caps on defaults until the OllaLink plan is
 known (B-9); gateway repo has no remote (B-11); the VM disk is close to full for all apps.
+**Verification status (2026-12-07):** gateway 60 unit/security tests and kit static checks (validate.sh, bash -n) pass
+locally; the real-Postgres SQL path, compose start-up, image build and every drill have NOT run yet (no Docker or
+Postgres on the workstation; the staging drill needs owner approval). Nothing is deployed.

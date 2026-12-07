@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+# Shared guards for every TranslateApp VM script. Source it, then call `init_env prod|staging`.
+# These scripts may only ever touch TranslateApp resources; everything else on the VM belongs to NetSec AI or PadhAI.
+set -euo pipefail
+
+readonly DISK_FLOOR_BYTES=5500000000 # NetSec refuses uploads below 5e9 bytes free; keep a 0.5e9 margin (D-020 #1)
+readonly MIN_MEM_AVAILABLE_KB=614400 # 600 MB
+readonly LOCK_FILE=/opt/translateapp/.deploy.lock # one TranslateApp operation at a time, both environments
+readonly FORBIDDEN_PORTS="22 53 3000 4100 4200 4300 4400 5432 55432 20241 20242"
+readonly FOREIGN_CONTAINERS="compose-postgres-1 netsecai-postgres-postgres-1"
+readonly FOREIGN_UNITS="aichat-api aichat-web ncert-kb-api netsecai-api netsecai-web cloudflared netsecai-cloudflared"
+
+die() { echo "translateapp: $*" >&2; exit 1; }
+log() { echo "translateapp: $*"; }
+
+# init_env prod|staging -> PROJECT, EDGE_PORT, APP_DIR, ETC_DIR, BACKUP_DIR
+init_env() {
+  case "${1:-}" in
+    prod) PROJECT=translateapp; EDGE_PORT=4800 ;;
+    staging) PROJECT=translateapp-staging; EDGE_PORT=4801 ;;
+    *) die "first argument must be 'prod' or 'staging' (got '${1:-}')" ;;
+  esac
+  ENVIRONMENT=$1
+  APP_DIR=/opt/$PROJECT
+  ETC_DIR=/etc/$PROJECT
+  BACKUP_DIR=/var/backups/$PROJECT
+  guard_name "$PROJECT"
+  for p in "$APP_DIR" "$ETC_DIR" "$BACKUP_DIR"; do guard_path "$p"; done
+  for p in $FORBIDDEN_PORTS; do [ "$EDGE_PORT" != "$p" ] || die "port $EDGE_PORT belongs to another application"; done
+}
+
+# Names we create or remove must be TranslateApp's: translateapp or translateapp-staging, optionally -suffix.
+guard_name() {
+  [[ "$1" =~ ^translateapp(-staging)?(-[a-z0-9][a-z0-9_-]*)?$ ]] || die "refusing non-TranslateApp name '$1'"
+}
+
+guard_path() {
+  local path=$1
+  [[ "$path" != *..* ]] || die "refusing path with '..': $path"
+  case "$path" in
+    /opt/translateapp | /opt/translateapp/* | /opt/translateapp-staging | /opt/translateapp-staging/* | \
+      /etc/translateapp | /etc/translateapp/* | /etc/translateapp-staging | /etc/translateapp-staging/* | \
+      /var/backups/translateapp | /var/backups/translateapp/* | \
+      /var/backups/translateapp-staging | /var/backups/translateapp-staging/*) ;;
+    *) die "refusing path outside TranslateApp: $path" ;;
+  esac
+}
+
+# A release id: r<UTC timestamp>-<gateway sha>-<web sha>-<kit sha>, nothing else.
+guard_release() {
+  [[ "$1" =~ ^r[0-9]{8}T[0-9]{6}Z(-[0-9a-f]{7,12}){3}$ ]] || die "invalid release id '$1'"
+}
+
+take_lock() {
+  mkdir -p /opt/translateapp
+  exec 9>"$LOCK_FILE"
+  flock -n 9 || die "another TranslateApp operation holds $LOCK_FILE"
+}
+
+check_disk() {
+  local avail
+  avail=$(df -B1 --output=avail / | tail -1 | tr -d ' ')
+  ((avail >= DISK_FLOOR_BYTES)) || die "only $avail bytes free on /, need >= $DISK_FLOOR_BYTES (NetSec needs 5e9)"
+}
+
+check_memory() {
+  local avail
+  avail=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
+  ((avail >= MIN_MEM_AVAILABLE_KB)) || die "only ${avail} kB memory available, need >= $MIN_MEM_AVAILABLE_KB kB"
+}
+
+# Deploys stay out of the aichat nightly backup window (timer at 03:15 UTC).
+check_backup_window() {
+  local hm
+  hm=$(date -u +%H%M)
+  if ((10#$hm >= 300 && 10#$hm < 345)); then die "inside the aichat backup window (03:00-03:45 UTC); try later"; fi
+}
+
+# The edge port must be free, or already ours.
+check_edge_port() {
+  local holder
+  holder=$(ss -ltnH "sport = :$EDGE_PORT" | head -1)
+  [ -z "$holder" ] && return 0
+  docker ps --filter "name=^${PROJECT}-edge$" --format '{{.Names}}' | grep -qx "${PROJECT}-edge" ||
+    die "port $EDGE_PORT is held by something that is not ${PROJECT}-edge"
+}
+
+# State of the other applications, compared before/after any change (D-020 #8). Read-only.
+foreign_snapshot() {
+  local c u
+  for c in $FOREIGN_CONTAINERS; do
+    echo "container $c $(docker inspect -f '{{.State.Status}} {{.State.StartedAt}}' "$c" 2>/dev/null || echo absent)"
+  done
+  for u in $FOREIGN_UNITS; do
+    echo "unit $u $(systemctl show -p ActiveState,NRestarts,ActiveEnterTimestamp --value "$u.service" | tr '\n' ' ')"
+  done
+  ss -ltnH | awk '{print "listen", $4}' | grep -v -E ":(4800|4801|20251)$" | sort
+}
+
+compare_foreign() {
+  local before=$1 after
+  after=$(foreign_snapshot)
+  if [ "$before" != "$after" ]; then
+    diff <(echo "$before") <(echo "$after") >&2 || true
+    die "ALERT: another application's state changed during this operation; investigate before anything else"
+  fi
+  log "other applications unchanged"
+}
+
+# Compose for this environment only, always with an explicit project name and env file.
+tcompose() {
+  local release
+  release=$(current_release)
+  docker compose --project-name "$PROJECT" --env-file "$APP_DIR/.env" \
+    -f "$APP_DIR/releases/$release/kit/compose.yaml" "$@"
+}
+
+current_release() {
+  [ -f "$APP_DIR/.env" ] || die "no active release in $APP_DIR/.env"
+  sed -n 's/^RELEASE=//p' "$APP_DIR/.env"
+}
+
+write_env() { # write_env <release> <file>
+  local public_host
+  public_host=$(sed -n 's/^PUBLIC_HOST=//p' "$ETC_DIR/deploy.conf")
+  [[ "$public_host" =~ ^[a-z0-9.-]+$ ]] || die "PUBLIC_HOST in $ETC_DIR/deploy.conf is missing or invalid"
+  umask 077
+  cat >"$2" <<EOF
+COMPOSE_PROJECT_NAME=$PROJECT
+RELEASE=$1
+EDGE_PORT=$EDGE_PORT
+PUBLIC_HOST=$public_host
+APP_DIR=$APP_DIR
+ETC_DIR=$ETC_DIR
+EOF
+}
+
+# Waits for the edge (and through it the gateway) to answer; returns non-zero on timeout.
+wait_healthy() {
+  local host i
+  host=$(sed -n 's/^PUBLIC_HOST=//p' "$APP_DIR/.env")
+  for i in $(seq 1 30); do
+    if curl -fsS -m 3 -H "Host: $host" "http://127.0.0.1:$EDGE_PORT/healthz" >/dev/null &&
+      curl -fsS -m 3 -H "Host: $host" "http://127.0.0.1:$EDGE_PORT/readyz" >/dev/null; then
+      return 0
+    fi
+    sleep 2
+  done
+  return 1
+}

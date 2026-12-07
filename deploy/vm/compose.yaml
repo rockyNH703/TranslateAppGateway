@@ -1,0 +1,125 @@
+# TranslateApp on the shared VM (10.1.50.94). One isolated Compose project per environment:
+#   prod: translateapp (edge on 127.0.0.1:4800)   staging: translateapp-staging (edge on 127.0.0.1:4801)
+# Every value comes from /opt/<project>/.env written by deploy.sh (no `current` symlink: D-020 #3).
+# Never reference NetSec AI / PadhAI resources here.
+name: ${COMPOSE_PROJECT_NAME:?}
+
+x-hardening: &hardening
+  restart: unless-stopped
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+  oom_score_adj: 500 # the kernel kills TranslateApp before NetSec AI / PadhAI under memory pressure
+  labels:
+    app: translateapp
+  logging:
+    driver: json-file
+    options: { max-size: "10m", max-file: "3" }
+
+services:
+  edge:
+    <<: *hardening
+    container_name: ${COMPOSE_PROJECT_NAME}-edge
+    image: nginxinc/nginx-unprivileged:stable-alpine@sha256:f5116ed4606f3eb015dd4a8e28cb9b351476dc0ad4bc6e9f93b19cec130cdf03
+    ports: ["127.0.0.1:${EDGE_PORT:?}:8080"] # the only host port; reached by the TranslateApp tunnel
+    environment:
+      NGINX_ENTRYPOINT_QUIET_LOGS: "1"
+    volumes:
+      - ${APP_DIR:?}/releases/${RELEASE:?}/web:/usr/share/nginx/html:ro
+      - ${APP_DIR}/releases/${RELEASE}/edge.conf:/etc/nginx/conf.d/default.conf:ro
+    tmpfs: [/tmp]
+    mem_limit: 48m
+    memswap_limit: 48m
+    cpus: 0.25
+    pids_limit: 64
+    depends_on: [gateway]
+    networks: [frontend]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "--header", "Host: ${PUBLIC_HOST:?}", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+  gateway:
+    <<: *hardening
+    container_name: ${COMPOSE_PROJECT_NAME}-gateway
+    image: translateapp-gateway:${RELEASE}
+    pull_policy: never # built on the VM by deploy.sh (D-020 #2)
+    environment:
+      HOST: 0.0.0.0
+      PORT: "8787"
+      TRUST_PROXY_HOPS: "1" # edge rebuilds X-Forwarded-For from CF-Connecting-IP (D-016)
+      ALLOWED_ORIGINS: https://${PUBLIC_HOST},tauri://localhost,http://tauri.localhost
+      OLLALINK_API_KEY_FILE: /run/secrets/ollalink_api_key
+      GATEWAY_TOKEN_SECRET_FILE: /run/secrets/gateway_token_secret
+      DATABASE_URL_FILE: /run/secrets/database_url
+    env_file:
+      - path: ${ETC_DIR:?}/gateway.env # optional tuning: rate limits and spend caps (names in INFRASTRUCTURE.md)
+        required: false
+    secrets: [ollalink_api_key, gateway_token_secret, database_url]
+    tmpfs: [/tmp]
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 1.0
+    pids_limit: 128
+    stop_grace_period: 15s
+    depends_on:
+      postgres:
+        condition: service_started # the gateway serves without the DB (in-memory budgets, /readyz 503)
+    networks: [frontend, backend]
+
+  postgres:
+    <<: *hardening
+    container_name: ${COMPOSE_PROJECT_NAME}-postgres
+    # The image already on the VM, by digest; never pulled or retagged (D-020 #4). Own container, own volume.
+    image: pgvector/pgvector@sha256:ccc6e83d6e35e931dc7c5def2022729d5a6c370318d099181995567ff1fb4d6b
+    pull_policy: never
+    user: "999:999" # runs as postgres directly, so no capabilities are needed
+    environment:
+      POSTGRES_DB: translateapp
+      POSTGRES_USER: translateapp
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+      PGDATA: /var/lib/postgresql/data/pgdata
+    command:
+      - postgres
+      - -c
+      - shared_buffers=32MB
+      - -c
+      - max_connections=20
+      - -c
+      - max_wal_size=64MB
+      - -c
+      - work_mem=2MB
+    secrets: [db_password]
+    volumes: [pgdata:/var/lib/postgresql/data]
+    tmpfs: [/tmp, /var/run/postgresql]
+    mem_limit: 192m
+    memswap_limit: 192m
+    cpus: 0.5
+    pids_limit: 128
+    stop_grace_period: 30s
+    networks: [backend]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "translateapp", "-d", "translateapp"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+# Files keep their host owner and mode outside Swarm: each is 0400 and owned by its consumer (D-020 #5).
+secrets:
+  ollalink_api_key: { file: "${ETC_DIR}/secrets/ollalink_api_key" }        # uid 1000 (node)
+  gateway_token_secret: { file: "${ETC_DIR}/secrets/gateway_token_secret" } # uid 1000
+  database_url: { file: "${ETC_DIR}/secrets/database_url" }                 # uid 1000
+  db_password: { file: "${ETC_DIR}/secrets/db_password" }                   # uid 999 (postgres)
+
+networks:
+  frontend:
+    labels: { app: translateapp }
+  backend:
+    internal: true # Postgres has no route out and no host port
+    labels: { app: translateapp }
+
+volumes:
+  pgdata:
+    labels: { app: translateapp }

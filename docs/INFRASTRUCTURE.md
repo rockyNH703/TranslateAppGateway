@@ -1,0 +1,155 @@
+# TranslateApp infrastructure (authoritative reference)
+
+Owner of this file: the gateway repo (web/desktop session); first draft by the mobile session on branch `infra/vm`.
+Live coordination status: `F:\TranslateAppAndroidIOS\.claude-coordination\INFRASTRUCTURE_STATUS.md` (keep both in step).
+**No secret values are ever written here.** Status 2026-12-07: kit ready, nothing deployed yet (staging approved, production
+needs the owner's go).
+
+## 1. Overall architecture
+```
+Web / Windows / macOS / Android / iOS
+          │  HTTPS + WSS  https://translate.namahos.com
+          ▼
+Cloudflare edge ── TranslateApp tunnel (translateapp-cloudflared.service, token-based)
+          │  http://127.0.0.1:4800 (loopback only)
+          ▼
+translateapp-edge  (nginx: web app at /, API at /v1/, speech WS at /v1/asr/realtime, security headers)
+          │  frontend network
+          ▼
+translateapp-gateway (Node 24; holds the OllaLink key) ──► https://ai.ollalink.com, gpu-tts, gpu-asr (wss)
+          │  backend network (internal, no route out)
+          ▼
+translateapp-postgres (dedicated; spend budgets + aggregated security events)
+```
+
+## 2. VM and isolation boundaries
+- VM `aitutor-ncert-production-325-94`, 10.1.50.94 (private), Ubuntu 24.04.5, 4 vCPU, 3.9 GB RAM, 48 GB disk; shared with
+  PadhAI/AI Tutor (aichat), the NCERT knowledge service and NetSec AI.
+- TranslateApp owns only resources named `translateapp*` (see 3–5). It never reads, modifies, stops or restarts:
+  `/opt/aichat`, `/etc/aichat`, `aichat-*`, `ncert-kb*`, `/opt/netsecai`, `/etc/netsecai`, `netsecai-*`,
+  `cloudflared.service`, `netsecai-cloudflared.service`, containers `compose-postgres-1` and
+  `netsecai-postgres-postgres-1`, ports 3000/4100/4200/4300/4400/5432/55432/20241/20242, `ayur.namahos.com`.
+- Every script sources `deploy/vm/lib.sh`, whose guards refuse any name/path outside TranslateApp, hold
+  `/opt/translateapp/.deploy.lock`, and compare the other applications' container start times, unit restart counts and
+  listeners before/after every change (any difference aborts with an alert).
+
+## 3. Directory structure (on the VM)
+| Path | Contents |
+|---|---|
+| `/opt/translateapp/releases/<release>/{gateway,web,kit,edge.conf}` | one release (3 kept); release id `r<UTC>-<gateway sha>-<web sha>-<kit sha>` |
+| `/opt/translateapp/.env` | active release (`RELEASE`, `EDGE_PORT`, `PUBLIC_HOST`, paths); `.env.previous` for rollback |
+| `/opt/translateapp/bin/` | scripts of the live release (used by the timers) |
+| `/etc/translateapp/` (0700 root) | `deploy.conf` (PUBLIC_HOST), `gateway.env` (optional limit tuning), `alert.env` (optional), `cloudflared.env` (tunnel token, 0600) |
+| `/etc/translateapp/secrets/` | `ollalink_api_key`, `gateway_token_secret`, `database_url` (0400 uid 1000), `db_password` (0400 uid 999) |
+| `/var/backups/translateapp/` (0700) | nightly `pg_dump -Fc`, 7 days |
+| Staging | same layout under `translateapp-staging` |
+
+## 4. Containers and services
+| Name | What | Limits |
+|---|---|---|
+| `translateapp-edge` | nginx-unprivileged (digest-pinned) | 48 MB, 0.25 CPU, 64 pids |
+| `translateapp-gateway` | `translateapp-gateway:<release>`, built on the VM | 256 MB, 1 CPU, 128 pids |
+| `translateapp-postgres` | `pgvector/pgvector@sha256:ccc6e8…` (already on the VM, `pull_policy: never`), user 999 | 192 MB, 0.5 CPU, 128 pids |
+| `translateapp-cloudflared.service` | own tunnel, DynamicUser | 96 MB, 25% CPU |
+| `translateapp-backup.timer` | 04:30 UTC | — |
+| `translateapp-healthcheck.timer` | every minute | — |
+All containers: read-only root, `cap_drop: ALL`, `no-new-privileges`, `memswap_limit = mem_limit`, `oom_score_adj 500`
+(killed before the other apps), json-file logs 10 MB × 3, label `app=translateapp`. Compose project `translateapp`.
+
+## 5. Port allocation
+| Port | Bind | Use |
+|---|---|---|
+| 4800 | 127.0.0.1 | prod edge (the only TranslateApp host port) |
+| 4801 | 127.0.0.1 | staging edge |
+| 20251 | 127.0.0.1 | TranslateApp tunnel metrics |
+Gateway (8787) and Postgres (5432) listen only inside Docker networks.
+
+## 6. Domain, DNS, TLS and tunnel
+- Hostname `translate.namahos.com` on the owner's existing Cloudflare zone, served by a **new** named tunnel created by
+  the owner in the Cloudflare dashboard (public hostname → `http://127.0.0.1:4800`). Only the tunnel token is placed in
+  `/etc/translateapp/cloudflared.env`. TLS terminates at Cloudflare (HTTPS + WSS); the tunnel is outbound-only, so no
+  inbound port or certificate on the VM. Never `cloudflared service install` (would rewrite the existing unit).
+- Cloudflare settings to confirm: WebSockets on (default), no caching on `/v1/*`, SSL "Full".
+
+## 7. API gateway
+Contract v1 (`contract/api.ts`): `POST /v1/session`, `GET /v1/languages`, `POST /v1/translate` (JSON or SSE),
+`GET /v1/tts/voices`, `POST /v1/tts`, `WS /v1/asr/realtime`; `GET /healthz` (liveness), `GET /readyz` (DB). Anonymous
+15-minute HS256 session tokens; per-IP (/64 for IPv6) and per-client limits; hourly global and per-IP spend budgets
+persisted in Postgres; origin allowlist for browsers and the speech WebSocket.
+
+## 8. Database
+Dedicated Postgres in `translateapp-postgres`, database/role `translateapp`, volume `translateapp_pgdata`, network
+`backend` (internal). Stores hourly spend budgets and aggregated security events (hour, kind, IP fingerprint): bounded
+size. `shared_buffers 32MB`, `max_connections 20`, `max_wal_size 64MB`. Only the gateway connects. If the DB is down the
+gateway keeps serving with in-memory budgets and `/readyz` returns 503 (deploys refuse to switch to an unready release).
+
+## 9. Environment variables (names only)
+Gateway (set by compose): `HOST`, `PORT`, `TRUST_PROXY_HOPS=1`, `ALLOWED_ORIGINS`, `OLLALINK_API_KEY_FILE`,
+`GATEWAY_TOKEN_SECRET_FILE`, `DATABASE_URL_FILE`. Optional tuning in `/etc/translateapp/gateway.env`: the limit and budget
+names in `.env.example` (`SESSIONS_PER_IP_PER_MINUTE`, `REQUESTS_PER_*`, `TTS_*`, `ASR_*`, `TRANSLATE_CHARS_PER_HOUR`,
+`TTS_CHARS_PER_HOUR`, `*_PER_IP_PER_HOUR`, `TOKEN_TTL_SECONDS`, upstream URLs). Postgres: `POSTGRES_DB`, `POSTGRES_USER`,
+`POSTGRES_PASSWORD_FILE`. Tunnel: `TUNNEL_TOKEN`. Alerts: `ALERT_WEBHOOK_URL`. Clients: web `VITE_API_MODE=live`,
+`VITE_API_BASE_URL`; mobile `EXPO_PUBLIC_API_BASE_URL` (EAS env); desktop CSP origins in `tauri.conf.json`.
+
+## 10. OllaLink connectivity
+Only the gateway holds the partner key (file secret, 0400 uid 1000) and sends it as `X-NH-GPU-Key` over HTTPS/WSS
+(redirects refused, 30 s / 90 s timeouts). Clients never see it; the web build is rejected if it names the provider.
+Verified from the VM: outbound HTTPS to ai.ollalink.com works.
+
+## 11. Firewall and network
+Host firewall is off today (ufw inactive); everything except SSH binds loopback, and TranslateApp adds no public listener
+(tunnel is outbound). Changing the host firewall is an owner decision (it affects the other apps). Docker networks:
+`translateapp_frontend` (edge, gateway; outbound allowed for the gateway), `translateapp_backend` (internal).
+
+## 12. Deployment procedure
+1. Owner approval. 2. On the VM once: `deploy/vm/secrets-init.sh prod`, install the OllaLink key (see script header),
+`/etc/translateapp/deploy.conf` with `PUBLIC_HOST=translate.namahos.com`, `deploy/vm/preflight.sh prod` must pass.
+3. From the workstation: `PUBLIC_HOST=translate.namahos.com deploy/vm/push.sh prod` (packs committed code, builds the web
+app, uploads, runs `deploy.sh`: lock → backup window / disk (≥ 5.5e9 B) / memory / port checks → snapshot → build image
+(nice) → DB backup → switch `.env` → `up -d` → wait for `/healthz` + `/readyz` → auto-rollback on failure → prune old
+TranslateApp releases → compare snapshot). 4. First time: `deploy/vm/install-units.sh prod` (timers, tunnel).
+Staging: same with `staging` (project `translateapp-staging`, port 4801, `/v1` reachable without Cloudflare).
+
+## 13. Rollback
+`deploy/vm/rollback.sh prod` restores `.env.previous` (previous image and web files are kept) and re-verifies health.
+`deploy.sh` does this automatically when a new release is unhealthy.
+
+## 14. Backup and recovery
+Nightly `translateapp-backup.timer` → `backup.sh prod` (`pg_dump -Fc`, verified with `pg_restore --list`, 7 days,
+disk-floor guarded); also before every deploy. Restore test: `restore.sh prod <dump>` restores into a throwaway
+network-less container and prints table row counts. Real restore: `restore.sh prod <dump> --apply` (backs up first).
+Secrets are not in the dumps; keep an offline copy of `/etc/translateapp/secrets` (owner). Off-VM copies: owner (B-17).
+
+## 15. Monitoring and logging
+`translateapp-healthcheck.timer` every minute: edge `/healthz` + `/readyz`, container health, disk floor → journal
+(`journalctl -t translateapp`) and `ALERT_WEBHOOK_URL`. Container logs: `docker logs translateapp-<svc>` (JSON; the edge log
+has no query strings or WebSocket token). Gateway logs keyed IP fingerprints, "budget exhausted", provider 401/403.
+
+## 16. Security controls
+Key only on the gateway (file secret); anonymous short-lived tokens; rate limits and spend budgets; origin allowlist;
+request size limits (edge 64 KB, gateway schema validation); WS auth-first with frame/size/time limits; edge drops
+unknown Host headers, rebuilds X-Forwarded-For from CF-Connecting-IP and refuses `/v1` without it; CSP, HSTS, nosniff,
+no-referrer, Permissions-Policy; hardened containers (see 4); CI: tests, npm audit, gitleaks, Trivy; kit validation
+`deploy/vm/validate.sh`. Findings ledger: `.claude-coordination/SECURITY_FINDINGS.md`.
+
+## 17. Troubleshooting
+| Symptom | Look at |
+|---|---|
+| 502/timeouts | `deploy/vm/status.sh prod`, `docker logs translateapp-gateway --tail 100` |
+| `/readyz` 503 | `docker logs translateapp-postgres`, disk, `docker inspect translateapp-postgres` |
+| Site down publicly but local OK | `systemctl status translateapp-cloudflared`, Cloudflare dashboard tunnel health |
+| Deploy refused | the message names the guard (disk, memory, window, port, lock) |
+| 429/503 to users | budgets/limits in gateway logs; tune in `gateway.env` (B-9) |
+
+## 18. Health-check commands
+`curl -s -H 'Host: translate.namahos.com' http://127.0.0.1:4800/healthz` · `.../readyz` · `deploy/vm/status.sh prod` ·
+`deploy/vm/preflight.sh prod` · `systemctl list-timers 'translateapp-*'` · public: `curl -sI https://translate.namahos.com/healthz`.
+
+## 19. Resources and capacity (measured 2026-12-07 09:26 UTC)
+RAM 1.9 GB available of 3.9 GB, swap 205 MB used; disk 6.4 GB free (87% used); load 0.14. TranslateApp expected ~250 MB
+RAM (hard caps ~600 MB) and < 1 GB disk. Deploys refuse below 5.5e9 bytes free (NetSec needs 5e9).
+
+## 20. Known limitations and open decisions
+Single gateway instance (limits in memory per process); no off-VM backups yet (B-17); alert destination (B-16); host
+firewall off (B-18); anonymous sessions without attestation (B-10); spend caps on defaults until the OllaLink plan is
+known (B-9); gateway repo has no remote (B-11); the VM disk is close to full for all apps.

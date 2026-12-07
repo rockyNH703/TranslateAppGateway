@@ -1,0 +1,9 @@
+[Unit]
+Description=Nightly TranslateApp backup (04:30 UTC, after the aichat backup at 03:15)
+
+[Timer]
+OnCalendar=*-*-* 04:30:00 UTC
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,8 @@
+[Unit]
+Description=TranslateApp health check (alerts only, never restarts other applications)
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/translateapp/bin/healthcheck.sh prod
+Nice=10

@@ -1,0 +1,9 @@
+[Unit]
+Description=TranslateApp database backup (translateapp project only)
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/translateapp/bin/backup.sh prod
+Nice=15
+IOSchedulingClass=idle

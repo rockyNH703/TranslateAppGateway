@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# validate.sh   Static checks of the deploy kit (no Docker, no VM). Run locally (bash/WSL) and in CI.
+set -uo pipefail
+cd "$(dirname "$0")"
+fails=0
+pass() { echo "ok   $*"; }
+fail() { echo "FAIL $*"; fails=$((fails + 1)); }
+expect_ok() { local d=$1; shift; if (set +e; "$@") >/dev/null 2>&1; then pass "$d"; else fail "$d"; fi; }
+expect_die() { local d=$1; shift; if (set +e; "$@") >/dev/null 2>&1; then fail "$d"; else pass "$d"; fi; }
+
+for f in *.sh; do bash -n "$f" && pass "syntax $f" || fail "syntax $f"; done
+if command -v shellcheck >/dev/null; then shellcheck -S warning -x ./*.sh && pass shellcheck || fail shellcheck; else echo "skip shellcheck (not installed)"; fi
+
+# Guards (lib.sh functions in subshells).
+# shellcheck source=lib.sh
+. ./lib.sh
+set +e
+expect_ok "init_env prod" init_env prod
+expect_ok "init_env staging" init_env staging
+expect_die "init_env rejects other environments" init_env netsecai
+expect_die "init_env rejects empty" init_env ""
+for n in translateapp translateapp-staging translateapp-edge translateapp-staging-restore-check translateapp-backup; do
+  expect_ok "guard_name accepts $n" guard_name "$n"
+done
+for n in netsecai-api aichat-web compose compose-postgres-1 netsecai-postgres ncert-kb-api cloudflared translateappx "" "translateapp;rm"; do
+  expect_die "guard_name rejects '$n'" guard_name "$n"
+done
+for p in /opt/translateapp /opt/translateapp/releases/r1 /etc/translateapp/secrets /var/backups/translateapp-staging/x.dump; do
+  expect_ok "guard_path accepts $p" guard_path "$p"
+done
+for p in /opt/aichat /etc/aichat /opt/netsecai /etc/netsecai /opt/ncert-kb /opt/translateapp/../aichat / /opt /etc/translateappx /var/backups/aichat; do
+  expect_die "guard_path rejects $p" guard_path "$p"
+done
+expect_ok "guard_release accepts a release id" guard_release r20261207T101500Z-abc1234-def5678-0123abc
+for r in latest ../x r2026-abc "r20261207T101500Z-abc1234-def5678-0123abc;x"; do
+  expect_die "guard_release rejects '$r'" guard_release "$r"
+done
+set -u
+
+# Static safety scans.
+grep -n "docker compose" ./*.sh | grep -v "lib.sh" | grep -q . && fail "docker compose outside tcompose()" || pass "compose only via tcompose (explicit project)"
+grep -nE "prune|docker (volume|network) rm|systemctl (stop|restart|disable) " ./*.sh | grep -v "^./validate.sh" | grep -q . && fail "broad prune/stop/restart found" || pass "no prune, no stop/restart of units"
+grep -nE "service install" ./*.sh systemd/* | grep -v "never" | grep -q . && fail "cloudflared service install used" || pass "no cloudflared service install"
+grep -nE "apt(-get)? |daemon.json|systemctl (restart|reload) docker" ./*.sh | grep -v "^./validate.sh" | grep -q . && fail "system package/daemon change found" || pass "no apt, no Docker daemon changes"
+ports=$(grep -cE '^\s+ports:' compose.yaml)
+[ "$ports" = 1 ] && grep -q '"127.0.0.1:${EDGE_PORT:?}:8080"' compose.yaml && pass "one host port, loopback only" || fail "host ports ($ports)"
+for k in mem_limit memswap_limit pids_limit; do
+  [ "$(grep -c "^    $k:" compose.yaml)" = 3 ] && pass "$k on all 3 services" || fail "$k missing on a service"
+done
+grep -q 'oom_score_adj: 500' compose.yaml && grep -c '<<: \*hardening' compose.yaml | grep -qx 3 && pass "hardening anchor on all 3 services" || fail "hardening anchor"
+grep -q 'internal: true' compose.yaml && pass "backend network internal" || fail "backend network not internal"
+grep -nE 'image: .*:latest|image: [^@]*$' compose.yaml | grep -v 'translateapp-gateway:' | grep -q . && fail "image not pinned by digest" || pass "third-party images pinned by digest"
+grep -q 'return 444' edge.conf.template && grep -q 'X-Forwarded-For $client_ip' edge.conf.template && pass "edge: unknown Host dropped, XFF rebuilt" || fail "edge host/xff"
+grep -q '\$request_uri\|\$args\|\$http_sec_websocket_protocol' edge.conf.template && fail "edge log may contain query/token" || pass "edge log has no query string or WS token"
+
+echo "validate: $fails failure(s)"
+exit $((fails > 0))

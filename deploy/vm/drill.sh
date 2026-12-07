@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# drill.sh staging <release-A> <release-B>   Owner-approved failure drills, STAGING ONLY (refuses prod).
+# Both releases must already be uploaded (push.sh staging, twice). Prints PASS/FAIL per drill; exits non-zero on any FAIL.
+# Precondition for (c): /etc/translateapp-staging/gateway.env sets a small TRANSLATE_CHARS_PER_HOUR (e.g. 2000).
+set -euo pipefail
+. "$(dirname "$0")/lib.sh"
+[ "${1:-}" = staging ] || die "drill.sh runs only against staging"
+init_env staging
+A=${2:-}; B=${3:-}
+guard_release "$A"; guard_release "$B"
+here=$(dirname "$0")
+fails=0
+result() { if [ "$1" = 0 ]; then echo "PASS $2"; else echo "FAIL $2"; fails=$((fails + 1)); fi; }
+host=$(sed -n 's/^PUBLIC_HOST=//p' "$ETC_DIR/deploy.conf")
+edge() { curl -s -o /dev/null -w '%{http_code}' -m 15 -H "Host: $host" "$@"; }
+token() {
+  curl -s -m 10 -H "Host: $host" -H 'Content-Type: application/json' \
+    -d '{"client_id":"00000000-0000-4000-8000-000000000001","platform":"web"}' \
+    "http://127.0.0.1:$EDGE_PORT/v1/session" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p'
+}
+translate() { # prints the HTTP status of one translation through the edge
+  edge -H "Authorization: Bearer $1" -H 'Content-Type: application/json' -d '{"text":"Good morning","target":"es"}' \
+    "http://127.0.0.1:$EDGE_PORT/v1/translate"
+}
+BEFORE=$(foreign_snapshot)
+
+# Start from release A (deploy.sh takes the lock itself, so the drill does not hold it).
+bash "$here/deploy.sh" staging "$A"
+
+# (a) real-database selfcheck
+docker exec "$PROJECT-gateway" node src/selfcheck.ts >/dev/null; result $? "a selfcheck"
+
+# (b) database down: API still serves, readiness says so, recovers
+set +e
+docker stop "$PROJECT-postgres" >/dev/null
+t=$(token); [ "$(translate "$t")" = 200 ]; result $? "b translate 200 while the DB is down"
+[ "$(edge "http://127.0.0.1:$EDGE_PORT/readyz")" = 503 ]; result $? "b readyz 503 while the DB is down"
+docker start "$PROJECT-postgres" >/dev/null
+ok=1; for _ in $(seq 1 20); do [ "$(edge "http://127.0.0.1:$EDGE_PORT/readyz")" = 200 ] && { ok=0; break; }; sleep 2; done
+result $ok "b readyz 200 within 40 s after the DB returns"
+
+# (c) spend survives a gateway restart: exhaust the small hourly budget, restart, expect it still exhausted
+t=$(token); code=200; for _ in $(seq 1 200); do code=$(translate "$t"); [ "$code" = 200 ] || break; done
+[ "$code" = 503 ] || [ "$code" = 429 ]; result $? "c budget exhausted before restart ($code)"
+sleep 6 # one flush interval
+docker restart "$PROJECT-gateway" >/dev/null; wait_healthy
+t=$(token); code=$(translate "$t"); { [ "$code" = 503 ] || [ "$code" = 429 ]; }; result $? "c budget still exhausted after restart ($code)"
+
+# (d) edge limits
+head -c 71680 /dev/zero | tr '\0' 'a' >/tmp/translateapp-drill-body
+[ "$(edge -H 'Content-Type: application/json' --data-binary @/tmp/translateapp-drill-body "http://127.0.0.1:$EDGE_PORT/v1/translate")" = 413 ]; result $? "d 70 KB body -> 413"
+rm -f /tmp/translateapp-drill-body
+[ "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H 'Host: evil.example' "http://127.0.0.1:$EDGE_PORT/")" = 000 ]; result $? "d unknown Host -> connection closed"
+[ "$(edge -H 'CF-Connecting-IP: 203.0.113.7' "http://127.0.0.1:$EDGE_PORT/v1/session" -X POST -H 'Content-Type: application/json' -d '{"client_id":"00000000-0000-4000-8000-000000000002","platform":"web"}')" = 201 ]
+result $? "d /v1 with a CF header works"
+
+# (e) backup and restore check
+bash "$here/backup.sh" staging >/dev/null; result $? "e backup"
+latest=$(ls -1t "$BACKUP_DIR"/*.dump | head -1)
+bash "$here/restore.sh" staging "$latest" >/dev/null; result $? "e restore check"
+
+# (f) release B, rollback to A, forward to B
+bash "$here/deploy.sh" staging "$B" >/dev/null; [ "$(current_release)" = "$B" ]; result $? "f deploy B"
+bash "$here/rollback.sh" staging >/dev/null; [ "$(current_release)" = "$A" ]; result $? "f rollback to A"
+bash "$here/deploy.sh" staging "$B" >/dev/null; [ "$(current_release)" = "$B" ]; result $? "f forward to B"
+
+# (g) the other applications never changed
+( compare_foreign "$BEFORE" ) >/dev/null; result $? "g NetSec AI / PadhAI / ncert unchanged"
+echo "drill: $fails failure(s)"
+exit $((fails > 0))

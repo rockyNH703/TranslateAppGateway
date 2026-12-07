@@ -70,6 +70,8 @@ check_backup_window
 log "starting release $RELEASE (previous: ${PREVIOUS:-none})"
 tcompose up -d --remove-orphans || fail_back "compose up failed"
 wait_healthy || fail_back "not healthy"
+# Real-database check inside the new gateway (migration, upsert read-back, events, purge).
+docker exec "${PROJECT}-gateway" node src/selfcheck.ts || fail_back "gateway selfcheck failed"
 
 # Keep the active release and the two before it; remove older release dirs and their images only.
 mapfile -t old < <(ls -1t "$APP_DIR/releases" | tail -n +4)

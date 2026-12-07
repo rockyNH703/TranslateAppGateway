@@ -54,6 +54,6 @@ grep -q 'return 444' edge.conf.template && grep -q 'X-Forwarded-For $client_ip' 
 grep -q '\$request_uri\|\$args\|\$http_sec_websocket_protocol' edge.conf.template && fail "edge log may contain query/token" || pass "edge log has no query string or WS token"
 
 awk "/default_server/,/}/" edge.conf.template | grep -q "access_log off" && grep -q "^  access_log /dev/stdout translateapp;" edge.conf.template && pass "edge: access log set per server (image log with query strings replaced)" || fail "edge access_log placement"
-grep -q "if ($http_cf_connecting_ip != \"\") { return 404; }" edge.conf.template && pass "edge: /readyz local only" || fail "edge /readyz exposed"
+grep -qF 'if ($http_cf_connecting_ip != "") { return 404; }' edge.conf.template && pass 'edge: /readyz local only' || fail 'edge /readyz exposed'
 echo "validate: $fails failure(s)"
 exit $((fails > 0))

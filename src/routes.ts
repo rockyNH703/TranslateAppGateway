@@ -36,12 +36,16 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const DESIGN_INSTRUCTIONS = "A calm, clear, natural speaking voice.";
 const STREAM_ERROR = `event: error\ndata: ${JSON.stringify(errorBody("upstream_unavailable", "The translation stream was interrupted."))}`;
 
-/** The contract's TranslateResponse, built only from known provider fields. */
+const LANGUAGE_CODE = /^[a-z]{2,3}(?:-[a-z0-9]{2,8}){0,2}$/i;
+const MAX_STREAM_EVENT_CHARS = 256 * 1024; // far above any real delta or final result
+const languageCode = (value: unknown): string | null => (typeof value === "string" && LANGUAGE_CODE.test(value) ? value : null);
+
+/** The contract's TranslateResponse, built only from known provider fields (codes must look like language codes). */
 function translateResult(data: Record<string, unknown>, translation: string, target: string, inputLength: number): TranslateResponse {
   return {
     translation,
-    source: typeof data.source === "string" ? data.source : null,
-    target: typeof data.target === "string" ? data.target : target,
+    source: languageCode(data.source),
+    target: languageCode(data.target) ?? target,
     numbers_verified: data.numbers_verified === true,
     characters: typeof data.characters === "number" ? data.characters : inputLength,
   };
@@ -54,7 +58,8 @@ function translateResult(data: Record<string, unknown>, translation: string, tar
  */
 function cleanEvent(block: string, target: string, inputLength: number): string | null {
   const lines = block.split("\n");
-  const event = lines.find((line) => line.startsWith("event:"))?.slice(6).trim().toLowerCase();
+  // Per the SSE spec the last `event:` line names the event.
+  const event = lines.filter((line) => line.startsWith("event:")).at(-1)?.slice(6).trim().toLowerCase();
   if (event === "error") return STREAM_ERROR;
   const raw = lines
     .filter((line) => line.startsWith("data:"))
@@ -172,18 +177,29 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, log
         // The provider's SSE events already match the contract (delta / done); each event is forwarded as soon as it is complete.
         const decoder = new TextDecoder();
         let pending = "";
+        let ended = false; // a done or error event has been sent; later provider events are ignored
         const forward = (block: string) => {
+          if (ended) return;
           const event = cleanEvent(block, target, input.length);
-          if (event) res.write(`${event}\n\n`);
+          if (!event) return;
+          ended = event === STREAM_ERROR || event.startsWith('data: {"done":true');
+          res.write(`${event}\n\n`);
         };
+        // CRLF, CR and LF all end lines; a CR at the end of a chunk waits, its LF may be in the next one.
+        const normalise = (text: string) => text.replace(/\r\n?/g, "\n");
         for await (const chunk of response.body ?? []) {
-          pending = (pending + decoder.decode(chunk, { stream: true })).replace(/\r\n/g, "\n");
+          pending += decoder.decode(chunk, { stream: true });
+          const heldCr = pending.endsWith("\r");
+          pending = normalise(heldCr ? pending.slice(0, -1) : pending) + (heldCr ? "\r" : "");
           for (let end = pending.indexOf("\n\n"); end !== -1; end = pending.indexOf("\n\n")) {
             forward(pending.slice(0, end));
             pending = pending.slice(end + 2);
           }
+          if (ended || pending.length > MAX_STREAM_EVENT_CHARS) break; // stops reading the provider stream
         }
-        if (pending.trim()) forward(pending);
+        if (!ended && pending.length <= MAX_STREAM_EVENT_CHARS && pending.trim()) forward(normalise(pending));
+        // Truncated, oversized or never finished: clients always get a definite end.
+        if (!ended && !signal.aborted) forward(STREAM_ERROR);
       } catch (error) {
         if (!signal.aborted) {
           log("warn", "translate stream interrupted", { error: (error as Error).message });

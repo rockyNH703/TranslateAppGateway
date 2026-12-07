@@ -22,7 +22,8 @@ const BASE_ENV = {
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 const calls: RequestInit[] = [];
 let translateFails = false;
-let streamFails = false;
+let streamBody: string | null = null;
+let translateBody: Record<string, unknown> | null = null;
 
 const fakeFetch: typeof fetch = async (input, init = {}) => {
   const url = String(input);
@@ -31,21 +32,8 @@ const fakeFetch: typeof fetch = async (input, init = {}) => {
   if (url === "http://asr.test/v1/languages") return json({ data: [{ code: "en", name: "English", locale: "en-US", auto_detect: true }] });
   if (url === "http://tts.test/v1/languages") return json({ data: [{ code: "es", name: "Spanish", default_voice: "noa", voices: ["noa"] }] });
   if (url === "http://ai.test/v1/translate") {
-    if (streamFails)
-      return new Response(
-        [
-          'data: {"delta": "Ho", "debug": "shard 1"}',
-          ": comment from shard 2",
-          'data: {"type": "error", "message": "shard 3"}',
-          'event: Error \ndata: {"message": "shard 4"}',
-          "data: plain text from shard 5",
-          'data: {"detail":\ndata: {"error": "shard 6"}}',
-          'data: {"done": true, "translation": "Hola", "source": null, "target": "es", "numbers_verified": true, "characters": 2, "node": "shard 7"}',
-          "",
-        ].join("\n\n"),
-        {
-        headers: { "Content-Type": "text/event-stream" },
-      });
+    if (streamBody !== null) return new Response(streamBody, { headers: { "Content-Type": "text/event-stream" } });
+    if (translateBody) return json(translateBody);
     if (translateFails) return json({ error: { code: "invalid", message: "internal detail: shard 7 at 10.0.0.5" } }, 422);
     return json({ translation: "ok", source: null, target: "es", numbers_verified: true, characters: 2 });
   }
@@ -54,7 +42,7 @@ const fakeFetch: typeof fetch = async (input, init = {}) => {
 };
 
 const logs: Array<{ level: string; message: string; fields: Record<string, unknown> }> = [];
-const app = createApp(loadConfig({ ...BASE_ENV, TRANSLATE_CHARS_PER_HOUR: "20", TTS_PER_IP_PER_MINUTE: "2" }), {
+const app = createApp(loadConfig({ ...BASE_ENV, TRANSLATE_CHARS_PER_HOUR: "100", TTS_PER_IP_PER_MINUTE: "2" }), {
   fetchImpl: fakeFetch,
   log: (level, message, fields = {}) => logs.push({ level, message, fields }),
 });
@@ -162,21 +150,76 @@ describe("gateway security hardening", () => {
     expect(status).toBe(403);
   });
 
-  // Extra fields, comments, typed errors, odd event names, plain text and multi-line JSON from the provider never reach
-  // the client: only rebuilt delta/done events and the gateway's own error event do.
-  it("forwards only contract fields from a provider stream and replaces its errors (SEC-GW-011, SEC-GW-022)", async () => {
-    streamFails = true;
-    const res = await fetch(`${base}/v1/translate`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "text/event-stream", Authorization: `Bearer ${await session()}` },
-      body: JSON.stringify({ text: "Hi", target: "es" }),
+  describe("translation stream from the provider (SEC-GW-011, 022, 025, 026, 027)", () => {
+    let token = "";
+    const streamed = async (body: string): Promise<string> => {
+      token ||= await session();
+      streamBody = body;
+      const res = await fetch(`${base}/v1/translate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "text/event-stream", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ text: "Hi", target: "es" }),
+      });
+      streamBody = null;
+      return res.text();
+    };
+    const events = (...blocks: string[]) => [...blocks, ""].join("\n\n");
+
+    it("forwards only rebuilt delta and done events: extra fields, comments, unknown events and odd codes never pass", async () => {
+      const body = await streamed(
+        events(
+          'data: {"delta": "Ho", "debug": "shard 1"}',
+          ": comment from shard 2",
+          "data: plain text from shard 5",
+          'data: {"detail":\ndata: {"info": "shard 6"}}',
+          'event: progress\ndata: {"pct": "shard 10"}',
+          'data: {"done": true, "translation": "Hola", "source": "internal shard 8 gpu-3 OOM", "target": "es", "numbers_verified": true, "characters": 2, "node": "shard 7"}',
+        ),
+      );
+      expect(body).toBe(
+        'data: {"delta":"Ho"}\n\ndata: {"done":true,"translation":"Hola","source":null,"target":"es","numbers_verified":true,"characters":2}\n\n',
+      );
     });
-    streamFails = false;
-    const body = await res.text();
-    expect(body).toContain('data: {"delta":"Ho"}');
-    expect(body).toContain('"done":true,"translation":"Hola"');
-    expect(body).toContain("upstream_unavailable");
-    expect(body).not.toContain("shard");
+
+    it.each([
+      ['data: {"type": "error", "message": "shard 3"}'],
+      ['event: Error \ndata: {"message": "shard 4"}'],
+      ['data: {"error": {"message": "shard 6"}}'],
+      ['event: delta\nevent: error\ndata: {"message": "shard 9"}'],
+    ])("replaces a provider error with the gateway's own and ends the stream: %s", async (error) => {
+      const body = await streamed(events('data: {"delta": "Ho"}', error, 'data: {"done": true, "translation": "Hola"}'));
+      expect(body).toContain('data: {"delta":"Ho"}');
+      expect(body).toContain("upstream_unavailable");
+      expect(body).not.toContain("shard");
+      expect(body).not.toContain('"done"');
+    });
+
+    it("ends a truncated stream with an error event", async () => {
+      const body = await streamed('data: {"delta": "Ho"}\n\ndata: {"done": tr');
+      expect(body).toContain('data: {"delta":"Ho"}');
+      expect(body).toContain("upstream_unavailable");
+      expect(body).not.toContain('"done"');
+    });
+
+    it("understands CR-only line endings", async () => {
+      const body = await streamed('data: {"delta": "Ho"}\r\rdata: {"done": true, "translation": "Hola"}\r\r');
+      expect(body).toContain('data: {"delta":"Ho"}');
+      expect(body).toContain('"done":true,"translation":"Hola"');
+      expect(body).not.toContain("upstream_unavailable");
+    });
+
+    it("stops an oversized event instead of buffering or forwarding it", async () => {
+      const body = await streamed(`data: {"delta": "${"a".repeat(300_000)}`);
+      expect(body).toContain("upstream_unavailable");
+      expect(body.length).toBeLessThan(1000);
+    });
+  });
+
+  it("returns only language codes for source and target (SEC-GW-025)", async () => {
+    translateBody = { translation: "Hola", source: "internal shard gpu-3 OOM", target: "es; node 7", numbers_verified: true, characters: 2 };
+    const res = await post("/v1/translate", await session(), { text: "Hi", target: "es" });
+    translateBody = null;
+    expect(await res.json()).toEqual({ translation: "Hola", source: null, target: "es", numbers_verified: true, characters: 2 });
   });
 
   it("does not pass provider error details to clients and never follows upstream redirects (GW-07, GW-08)", async () => {
@@ -192,10 +235,13 @@ describe("gateway security hardening", () => {
 
   it("stops calling the provider once the hourly translation budget is spent (GW-02)", async () => {
     const token = await session();
-    // 2 characters were spent by the previous test; the budget is 20.
-    expect((await post("/v1/translate", token, { text: "a".repeat(10), target: "es" })).status).toBe(200);
+    const send = () => post("/v1/translate", token, { text: "a".repeat(10), target: "es" });
+    // Earlier tests spent part of the budget; spend the rest, then the next request must not reach the provider.
+    let res = await send();
+    for (let i = 0; i < 20 && res.status === 200; i++) res = await send();
+    expect(res.status).toBe(503);
     const before = calls.length;
-    const res = await post("/v1/translate", token, { text: "a".repeat(10), target: "es" });
+    res = await send();
     expect(res.status).toBe(503);
     expect(res.headers.get("retry-after")).toBeTruthy();
     expect(((await res.json()) as { error: { code: string } }).error.code).toBe("busy");
@@ -251,6 +297,9 @@ describe("client address behind proxies (GW-03)", () => {
     expect(addressKey("2001:db8::1")).toBe("2001:db8:0:0::/64");
     expect(addressKey("::ffff:203.0.113.9")).toBe("203.0.113.9");
     expect(addressKey("::ffff:cb00:7109")).toBe("203.0.113.9");
+    expect(addressKey("0:0:0:0:0:ffff:cb00:7109")).toBe("203.0.113.9"); // SEC-GW-028
+    expect(addressKey("::FFFF:203.0.113.9")).toBe("203.0.113.9");
+    expect(addressKey("2001:0db8:0001:0002:0000:0000:0000:0001")).toBe(addressKey("2001:db8:1:2::9"));
     expect(addressKey("203.0.113.9")).toBe("203.0.113.9");
   });
 });

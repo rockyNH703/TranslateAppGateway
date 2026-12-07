@@ -93,7 +93,9 @@ function withoutPort(entry: string): string {
 
 /** IPv4 as is; IPv6 by its /64 (one subscriber's block), so rotating inside it does not multiply per-address limits. */
 export function addressKey(ip: string): string {
-  const lower = ip.toLowerCase();
+  let lower = ip.toLowerCase().split("%")[0];
+  // One canonical form per address (0:0:0:0:0:ffff:… and ::ffff:1.2.3.4 both become ::ffff:hex:hex).
+  if (isIP(lower) === 6) lower = new URL(`http://[${lower}]`).hostname.slice(1, -1);
   const mapped = lower.startsWith("::ffff:") ? lower.slice(7) : lower;
   if (isIPv4(mapped)) return mapped;
   if (mapped !== lower && /^[0-9a-f]{1,4}:[0-9a-f]{1,4}$/.test(mapped)) {

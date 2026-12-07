@@ -27,6 +27,13 @@ BEFORE=$(foreign_snapshot)
 # Start from release A (deploy.sh takes the lock itself, so the drill does not hold it).
 bash "$here/deploy.sh" staging "$A"
 
+# Budgets persist across restarts (that is drill (c)), so a drill run within the hour of an earlier one would start
+# with an exhausted budget. Start from a clean window: STAGING data only (this script refuses prod).
+docker stop "$PROJECT-gateway" >/dev/null
+docker exec "$PROJECT-postgres" psql -U translateapp -d translateapp -qc "DELETE FROM budget_windows" >/dev/null
+docker start "$PROJECT-gateway" >/dev/null
+wait_healthy || die "staging gateway did not come back after the budget reset"
+
 # (a) real-database selfcheck
 docker exec "$PROJECT-gateway" node src/selfcheck.ts >/dev/null; result $? "a selfcheck"
 

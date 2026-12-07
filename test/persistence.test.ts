@@ -117,6 +117,57 @@ describe("persistence", () => {
     await t.persistence.close();
   });
 
+  it("attaches a database that comes up after startup, restores without lowering spend, then flushes (I9-2)", async () => {
+    const fake = fakeStore([{ name: "translate", key: "", windowStart: 1_000, used: 40 }]);
+    const budgets = { global: { translate: new Budget(100, HOUR, 0) }, perIp: {} };
+    const persistence = createPersistence(null, budgets, () => {}, { required: true, now: () => 10_000 });
+    budgets.global.translate.spend(60, 10_000); // spent while the database was down
+    expect(await persistence.ready()).toBe(false);
+    await persistence.attach(fake.store);
+    expect(budgets.global.translate.state().used).toBe(60); // the smaller persisted value never wins
+    await persistence.flush();
+    expect(fake.saved.at(-1)).toEqual([{ name: "translate", key: "", windowStart: 0, used: 60 }]);
+    await persistence.close();
+  });
+
+  it("caches readiness so probes cannot hammer the database (I9-3)", async () => {
+    let pings = 0;
+    const fake = fakeStore();
+    fake.store.ping = async () => void pings++;
+    let clock = 0;
+    const persistence = createPersistence(fake.store, { global: {}, perIp: {} }, () => {}, { now: () => clock });
+    for (let i = 0; i < 50; i++) await persistence.ready();
+    clock = 2_500;
+    await persistence.ready();
+    expect(pings).toBe(2);
+    await persistence.close();
+  });
+
+  it("caps distinct addresses per hour into an overflow row (I9-4)", async () => {
+    const t = setup();
+    for (let i = 0; i < 2_100; i++) t.persistence.record("http_429", `fp${i}`);
+    await t.persistence.flush();
+    const rows = t.events[0];
+    expect(rows).toHaveLength(2_001);
+    expect(rows.find((r) => r.ip === "overflow")?.count).toBe(100);
+    await t.persistence.close();
+  });
+
+  it("does not count events twice when only the retention purge fails, and closes once (I9-6, I9-8)", async () => {
+    const t = setup();
+    let closes = 0;
+    t.store.purge = async () => {
+      throw new Error("purge failed");
+    };
+    t.store.close = async () => void closes++;
+    t.persistence.record("http_401", "fp");
+    await t.persistence.flush();
+    await t.persistence.flush();
+    expect(t.events.flat().reduce((n, r) => n + r.count, 0)).toBe(1);
+    await Promise.all([t.persistence.close(), t.persistence.close()]);
+    expect(closes).toBe(1);
+  });
+
   it("is a no-op without a store, and not ready when a configured database was unreachable", async () => {
     const budgets = { global: {}, perIp: {} };
     expect(await createPersistence(null, budgets, () => {}).ready()).toBe(true);
@@ -142,6 +193,8 @@ describe("readiness and secrets from files", () => {
     expect(config.tokenSecret.toString()).toBe("x".repeat(40));
     expect(config.databaseUrl).toBe("postgres://translateapp:pw@postgres:5432/translateapp");
     expect(() => loadConfig({ ...env, GATEWAY_TOKEN_SECRET_FILE: file("short", "abc") })).toThrow(/GATEWAY_TOKEN_SECRET/);
+    // A configured but empty secret file fails closed instead of silently turning persistence off (I9-5).
+    expect(() => loadConfig({ ...env, DATABASE_URL_FILE: file("empty", "") })).toThrow(/DATABASE_URL_FILE points to an empty file/);
   });
 
   it("answers /readyz 200 in memory mode and 503 when the configured database is unreachable", async () => {

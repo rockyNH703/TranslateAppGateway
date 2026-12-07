@@ -25,6 +25,8 @@ export interface App {
   server: Server;
   /** Restores persisted budgets; call before listening. */
   init: () => Promise<void>;
+  /** Hands over a database that became reachable after startup. */
+  attachStore: (store: Store) => Promise<void>;
   close: () => Promise<void>;
 }
 
@@ -130,6 +132,7 @@ export function createApp(config: Config, options: AppOptions = {}): App {
   return {
     server,
     init: () => persistence.restore(),
+    attachStore: (store) => persistence.attach(store),
     // Graceful: stop accepting, let in-flight requests finish (bounded), end live speech sessions, flush budgets.
     close: async () => {
       clearInterval(sweep);

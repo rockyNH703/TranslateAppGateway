@@ -52,6 +52,8 @@ export async function createPgStore(connectionString: string, log: Logger): Prom
     connectionTimeoutMillis: 2_000,
     idleTimeoutMillis: 30_000,
     statement_timeout: 2_000,
+    // Client-side bound too: a silently stalled TCP connection would otherwise never settle (I9-1).
+    query_timeout: 3_000,
     application_name: "translateapp-gateway",
   });
   // Without a listener, an idle client's error (database restart, network blip) would crash the process.

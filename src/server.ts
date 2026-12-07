@@ -19,24 +19,38 @@ for (const event of ["uncaughtException", "unhandledRejection"] as const) {
   });
 }
 
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 /** Connects to Postgres (a few tries while it starts); on failure the gateway still serves, in memory, and /readyz says 503. */
-async function connectStore(url: string): Promise<Store | null> {
-  for (let attempt = 1; ; attempt++) {
+async function connectStore(url: string, attempts: number): Promise<Store | null> {
+  for (let attempt = 1; attempt <= attempts; attempt++) {
     try {
       return await createPgStore(url, jsonLogger);
     } catch (error) {
-      if (attempt === 5) {
-        jsonLogger("error", "database unreachable at startup; serving with in-memory budgets", { error: (error as Error).message });
+      if (attempt === attempts) {
+        jsonLogger("error", "database unreachable; serving with in-memory budgets", { error: (error as Error).message });
         return null;
       }
-      await new Promise((resolve) => setTimeout(resolve, 2_000));
+      await sleep(2_000);
     }
   }
+  return null;
 }
 
-const store = config.databaseUrl ? await connectStore(config.databaseUrl) : null;
+const store = config.databaseUrl ? await connectStore(config.databaseUrl, 5) : null;
 const app = createApp(config, { store, storeRequired: Boolean(config.databaseUrl) });
 await app.init();
+if (config.databaseUrl && !store) {
+  // Keep trying in the background so persistence comes back without a restart (I9-2).
+  const url = config.databaseUrl;
+  void (async () => {
+    for (;;) {
+      await sleep(30_000);
+      const late = await connectStore(url, 1);
+      if (late) return app.attachStore(late);
+    }
+  })();
+}
 app.server.listen(config.port, config.host, () => {
   jsonLogger("info", "gateway listening", { host: config.host, port: config.port, persistence: store ? "postgres" : "memory", origins: [...config.allowedOrigins] });
 });

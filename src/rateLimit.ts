@@ -71,10 +71,14 @@ export class Budget {
     return { windowStart: this.#windowStart, used: this.#used };
   }
 
-  /** Resumes a persisted window if it has not ended; a stale or bad row is ignored. */
+  /**
+   * Resumes a persisted window if it has not ended and records more spend than this process has seen (so a late restore
+   * never lowers what was spent); a stale or bad row is ignored.
+   */
   restore(windowStart: number, used: number, now = Date.now()): void {
     if (!Number.isFinite(windowStart) || !Number.isFinite(used) || used < 0) return;
     if (windowStart > now || now - windowStart >= this.windowMs) return;
+    if (!this.expired(now) && used <= this.#used) return;
     this.#windowStart = windowStart;
     this.#used = used;
   }

@@ -47,7 +47,11 @@ function int(env: Env, name: string, fallback: number, min: number, max: number)
 /** A secret from NAME, or from the file named by NAME_FILE (container secrets). Messages never contain the value. */
 function secret(env: Env, name: string): string {
   const file = env[`${name}_FILE`]?.trim();
-  return (file ? readFileSync(file, "utf8") : env[name] ?? "").trim();
+  if (!file) return (env[name] ?? "").trim();
+  const value = readFileSync(file, "utf8").trim();
+  // A configured but empty file is a broken deploy, not "feature off" (I9-5).
+  if (!value) throw new Error(`${name}_FILE points to an empty file`);
+  return value;
 }
 
 function partnerKey(env: Env): string {

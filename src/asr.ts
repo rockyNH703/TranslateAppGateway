@@ -325,7 +325,11 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
         return true;
       };
       const origin = req.headers.origin;
-      if (origin && !config.allowedOrigins.has(origin) && !origin.startsWith("file://")) return refuse(403, "Forbidden", "origin");
+      // React Native sends the socket URL's own origin; the gateway serves no pages, so no page can run there.
+      const own = req.headers.host ? [`http://${req.headers.host}`, `https://${req.headers.host}`] : [];
+      if (origin && !config.allowedOrigins.has(origin) && !own.includes(origin) && !origin.startsWith("file://")) {
+        return refuse(403, "Forbidden", "origin");
+      }
       // client_id is client-chosen, so the address is what bounds unauthenticated sockets and session churn.
       if (connectsPerIp.take(ip) > 0) return refuse(429, "Too Many Requests", "rate_limited");
       if ((perIp.get(ip) ?? 0) >= config.limits.asrSocketsPerIp) return refuse(429, "Too Many Requests", "socket_limit");

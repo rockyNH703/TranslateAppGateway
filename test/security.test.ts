@@ -1,6 +1,7 @@
 import type { IncomingMessage } from "node:http";
 import { type AddressInfo, connect as tcpConnect } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { WebSocket as WsClient } from "ws";
 import { createApp } from "../src/app.ts";
 import { loadConfig } from "../src/config.ts";
 import { clientIp } from "../src/http.ts";
@@ -114,6 +115,21 @@ describe("gateway security hardening", () => {
     expect(messages.map((m) => m.code)).toEqual(["bad_request", "bad_request"]);
     expect((await fetch(`${base}/healthz`)).status).toBe(200);
     ws.close(1000);
+  });
+
+  it("accepts the gateway's own origin (React Native) and refuses other sites' origins", async () => {
+    const open = (origin: string) =>
+      new Promise<number | "open">((resolve) => {
+        const ws = new WsClient(`ws://127.0.0.1:${port}/v1/asr/realtime`, ["verba.v1"], { origin });
+        ws.on("open", () => {
+          ws.close();
+          resolve("open");
+        });
+        ws.on("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+        ws.on("error", () => undefined);
+      });
+    expect(await open(`http://127.0.0.1:${port}`)).toBe("open");
+    expect(await open("https://evil.example")).toBe(403);
   });
 
   it("does not pass provider error details to clients and never follows upstream redirects (GW-07, GW-08)", async () => {

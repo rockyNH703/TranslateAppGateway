@@ -36,20 +36,43 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-
 const DESIGN_INSTRUCTIONS = "A calm, clear, natural speaking voice.";
 const STREAM_ERROR = `event: error\ndata: ${JSON.stringify(errorBody("upstream_unavailable", "The translation stream was interrupted."))}`;
 
-/** Passes a provider SSE event through unchanged, except error events, whose text can carry provider internals. */
-function cleanEvent(block: string): string {
+/** The contract's TranslateResponse, built only from known provider fields. */
+function translateResult(data: Record<string, unknown>, translation: string, target: string, inputLength: number): TranslateResponse {
+  return {
+    translation,
+    source: typeof data.source === "string" ? data.source : null,
+    target: typeof data.target === "string" ? data.target : target,
+    numbers_verified: data.numbers_verified === true,
+    characters: typeof data.characters === "number" ? data.characters : inputLength,
+  };
+}
+
+/**
+ * Allowlist for provider SSE events: deltas and the final result are rebuilt from contract fields, error events become
+ * the gateway's fixed error event, and anything else (comments, unknown events, non-JSON) is dropped, so provider text
+ * never reaches clients. Returns null to drop.
+ */
+function cleanEvent(block: string, target: string, inputLength: number): string | null {
   const lines = block.split("\n");
-  if (lines.some((line) => /^event:\s*error$/.test(line))) return STREAM_ERROR;
-  for (const line of lines) {
-    if (!line.startsWith("data:")) continue;
-    try {
-      const data = JSON.parse(line.slice(5)) as unknown;
-      if (data && typeof data === "object" && "error" in data) return STREAM_ERROR;
-    } catch {
-      // not JSON: leave it as the provider sent it
-    }
+  const event = lines.find((line) => line.startsWith("event:"))?.slice(6).trim().toLowerCase();
+  if (event === "error") return STREAM_ERROR;
+  const raw = lines
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice(5).replace(/^ /, ""))
+    .join("\n");
+  let data: unknown;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    return null;
   }
-  return block;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const fields = data as Record<string, unknown>;
+  if (typeof fields.delta === "string") return `data: ${JSON.stringify({ delta: fields.delta })}`;
+  if (fields.done === true && typeof fields.translation === "string") {
+    return `data: ${JSON.stringify({ done: true, ...translateResult(fields, fields.translation, target, inputLength) })}`;
+  }
+  return "error" in fields || fields.type === "error" ? STREAM_ERROR : null;
 }
 
 function text(value: unknown, field: string, max: number): string {
@@ -149,14 +172,18 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, log
         // The provider's SSE events already match the contract (delta / done); each event is forwarded as soon as it is complete.
         const decoder = new TextDecoder();
         let pending = "";
+        const forward = (block: string) => {
+          const event = cleanEvent(block, target, input.length);
+          if (event) res.write(`${event}\n\n`);
+        };
         for await (const chunk of response.body ?? []) {
           pending = (pending + decoder.decode(chunk, { stream: true })).replace(/\r\n/g, "\n");
           for (let end = pending.indexOf("\n\n"); end !== -1; end = pending.indexOf("\n\n")) {
-            res.write(`${cleanEvent(pending.slice(0, end))}\n\n`);
+            forward(pending.slice(0, end));
             pending = pending.slice(end + 2);
           }
         }
-        if (pending.trim()) res.write(`${cleanEvent(pending)}\n\n`);
+        if (pending.trim()) forward(pending);
       } catch (error) {
         if (!signal.aborted) {
           log("warn", "translate stream interrupted", { error: (error as Error).message });
@@ -169,14 +196,7 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, log
 
     const data = (await upstream.json(url, { body: upstreamBody, signal })) as Record<string, unknown>;
     if (typeof data.translation !== "string") throw new HttpError(502, "upstream_unavailable", "The AI service sent an unexpected answer.");
-    const response: TranslateResponse = {
-      translation: data.translation,
-      source: typeof data.source === "string" ? data.source : null,
-      target: typeof data.target === "string" ? data.target : target,
-      numbers_verified: data.numbers_verified === true,
-      characters: typeof data.characters === "number" ? data.characters : input.length,
-    };
-    sendJson(res, 200, response);
+    sendJson(res, 200, translateResult(data, data.translation, target, input.length));
   }
 
   async function voices(url: URL, res: ServerResponse) {

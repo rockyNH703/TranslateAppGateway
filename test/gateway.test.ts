@@ -122,8 +122,9 @@ describe("gateway HTTP API", () => {
     const res = await api("/v1/translate", { method: "POST", headers: { Accept: "text/event-stream" }, body: JSON.stringify({ text: "Hi", target: "es" }) });
     expect(res.headers.get("content-type")).toContain("text/event-stream");
     const body = await res.text();
-    expect(body).toContain('"delta": "Ho"');
-    expect(body).toContain('"done": true');
+    // Events are rebuilt from contract fields (compact JSON), not passed through byte for byte.
+    expect(body).toContain('data: {"delta":"Ho"}');
+    expect(body).toContain('data: {"done":true,"translation":"Hola","source":null,"target":"es","numbers_verified":true,"characters":2}');
   });
 
   it("routes text-to-speech to the default voice, or the design voice when there is none", async () => {

@@ -32,7 +32,18 @@ const fakeFetch: typeof fetch = async (input, init = {}) => {
   if (url === "http://tts.test/v1/languages") return json({ data: [{ code: "es", name: "Spanish", default_voice: "noa", voices: ["noa"] }] });
   if (url === "http://ai.test/v1/translate") {
     if (streamFails)
-      return new Response('data: {"delta": "Ho"}\n\nevent: error\ndata: {"error": {"message": "internal shard 7 at 10.0.0.5"}}\n\n', {
+      return new Response(
+        [
+          'data: {"delta": "Ho", "debug": "shard 1"}',
+          ": comment from shard 2",
+          'data: {"type": "error", "message": "shard 3"}',
+          'event: Error \ndata: {"message": "shard 4"}',
+          "data: plain text from shard 5",
+          'data: {"detail":\ndata: {"error": "shard 6"}}',
+          'data: {"done": true, "translation": "Hola", "source": null, "target": "es", "numbers_verified": true, "characters": 2, "node": "shard 7"}',
+          "",
+        ].join("\n\n"),
+        {
         headers: { "Content-Type": "text/event-stream" },
       });
     if (translateFails) return json({ error: { code: "invalid", message: "internal detail: shard 7 at 10.0.0.5" } }, 422);
@@ -151,7 +162,9 @@ describe("gateway security hardening", () => {
     expect(status).toBe(403);
   });
 
-  it("replaces provider error events inside a translation stream with the gateway's wording (SEC-GW-011)", async () => {
+  // Extra fields, comments, typed errors, odd event names, plain text and multi-line JSON from the provider never reach
+  // the client: only rebuilt delta/done events and the gateway's own error event do.
+  it("forwards only contract fields from a provider stream and replaces its errors (SEC-GW-011, SEC-GW-022)", async () => {
     streamFails = true;
     const res = await fetch(`${base}/v1/translate`, {
       method: "POST",
@@ -160,7 +173,8 @@ describe("gateway security hardening", () => {
     });
     streamFails = false;
     const body = await res.text();
-    expect(body).toContain('"delta": "Ho"');
+    expect(body).toContain('data: {"delta":"Ho"}');
+    expect(body).toContain('"done":true,"translation":"Hola"');
     expect(body).toContain("upstream_unavailable");
     expect(body).not.toContain("shard");
   });
@@ -226,11 +240,17 @@ describe("client address behind proxies (GW-03)", () => {
     expect(clientIp(req("6.6.6.6, not-an-ip"), 1)).toBe("10.0.0.2");
   });
 
+  it("strips a port the proxy recorded with the address (SEC-GW-023)", () => {
+    expect(clientIp(req("6.6.6.6, 203.0.113.9:5678"), 1)).toBe("203.0.113.9");
+    expect(clientIp(req("[2001:db8:1:2::1]:443"), 1)).toBe("2001:db8:1:2::/64");
+  });
+
   it("keys IPv6 clients by /64 so rotating inside it does not multiply limits (SEC-GW-020)", () => {
     expect(addressKey("2001:db8:1:2:aaaa::1")).toBe(addressKey("2001:db8:1:2:bbbb:cccc:dddd:2"));
     expect(addressKey("2001:db8:1:2:aaaa::1")).not.toBe(addressKey("2001:db8:1:3::1"));
     expect(addressKey("2001:db8::1")).toBe("2001:db8:0:0::/64");
     expect(addressKey("::ffff:203.0.113.9")).toBe("203.0.113.9");
+    expect(addressKey("::ffff:cb00:7109")).toBe("203.0.113.9");
     expect(addressKey("203.0.113.9")).toBe("203.0.113.9");
   });
 });

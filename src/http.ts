@@ -78,10 +78,17 @@ export function clientIp(req: IncomingMessage, hops: number): string {
       .split(",")
       .map((entry) => entry.trim())
       .filter(Boolean);
-    const entry = chain.length >= hops ? chain[chain.length - hops] : "";
+    const entry = chain.length >= hops ? withoutPort(chain[chain.length - hops]) : "";
     if (isIP(entry)) return addressKey(entry);
   }
   return addressKey(req.socket.remoteAddress ?? "unknown");
+}
+
+/** Some proxies record the client's port too: "203.0.113.9:5678" or "[2001:db8::1]:443". */
+function withoutPort(entry: string): string {
+  const bracketed = /^\[([^\]]+)\](?::\d+)?$/.exec(entry);
+  if (bracketed) return bracketed[1];
+  return /^[\d.]+:\d+$/.test(entry) ? entry.slice(0, entry.lastIndexOf(":")) : entry;
 }
 
 /** IPv4 as is; IPv6 by its /64 (one subscriber's block), so rotating inside it does not multiply per-address limits. */
@@ -89,6 +96,11 @@ export function addressKey(ip: string): string {
   const lower = ip.toLowerCase();
   const mapped = lower.startsWith("::ffff:") ? lower.slice(7) : lower;
   if (isIPv4(mapped)) return mapped;
+  if (mapped !== lower && /^[0-9a-f]{1,4}:[0-9a-f]{1,4}$/.test(mapped)) {
+    // hex form of an IPv4-mapped address (::ffff:cb00:7109 = 203.0.113.9)
+    const [high, low] = mapped.split(":").map((group) => parseInt(group, 16));
+    return [high >> 8, high & 255, low >> 8, low & 255].join(".");
+  }
   if (isIP(lower) !== 6) return ip;
   const [head = "", tail = ""] = lower.split("%")[0].split("::");
   const width = (part: string) => (part ? part.split(":").reduce((n, group) => n + (group.includes(".") ? 2 : 1), 0) : 0);

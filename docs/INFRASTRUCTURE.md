@@ -169,3 +169,16 @@ known (B-9); gateway repo has no remote (B-11); the VM disk is close to full for
 **Verification status (2026-12-07):** gateway 60 unit/security tests and kit static checks (validate.sh, bash -n) pass
 locally; the real-Postgres SQL path, compose start-up, image build and every drill have NOT run yet (no Docker or
 Postgres on the workstation; the staging drill needs owner approval). Nothing is deployed.
+
+## 21. Production configuration per platform (checked 2026-12-07)
+| Platform | How it finds the gateway | Works with the quick tunnel (changing name)? | Verified |
+|---|---|---|---|
+| Web | `VITE_API_BASE_URL=same-origin` (push.sh): calls the host that serves it; edge CSP `connect-src 'self' wss://<host>` | **yes** | build + local stand-in drill 15/15; not deployed |
+| Windows (Tauri) | build-time `VITE_API_BASE_URL=https://<stable host>`; Tauri CSP `connect-src` must list `https://` and `wss://` of that host; origin `http://tauri.localhost` is in ALLOWED_ORIGINS | no: the URL is baked into the app | `verba.exe` built and driven end to end against a local gateway (session + translate 200, "Buenos días…" shown) |
+| macOS (Tauri) | same as Windows; origin `tauri://localhost` | no | not built (needs a Mac) |
+| Android (Expo) | EAS `EXPO_PUBLIC_API_BASE_URL=https://<stable host>`; RN sends the host's own origin (in ALLOWED_ORIGINS) | no | APK built (debug key, allowBackup=false, no key inside); not run on a device; EAS env needs the owner's Expo login |
+| iOS (Expo) | same as Android | no | blocked: Apple Developer + Expo accounts |
+
+Consequence: the quick tunnel (D-021) serves the **web app only**. Windows, macOS, Android and iOS need a stable hostname
+(named tunnel on the owner's zone, e.g. `translate.namahos.com`, or any domain) before their production builds can be
+made; the Tauri CSP in CB1 (`src-tauri/tauri.conf.json`) currently lists `translate.namahos.com` and must match it.

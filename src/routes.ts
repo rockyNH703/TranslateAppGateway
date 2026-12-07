@@ -34,6 +34,23 @@ interface Deps {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DESIGN_INSTRUCTIONS = "A calm, clear, natural speaking voice.";
+const STREAM_ERROR = `event: error\ndata: ${JSON.stringify(errorBody("upstream_unavailable", "The translation stream was interrupted."))}`;
+
+/** Passes a provider SSE event through unchanged, except error events, whose text can carry provider internals. */
+function cleanEvent(block: string): string {
+  const lines = block.split("\n");
+  if (lines.some((line) => /^event:\s*error$/.test(line))) return STREAM_ERROR;
+  for (const line of lines) {
+    if (!line.startsWith("data:")) continue;
+    try {
+      const data = JSON.parse(line.slice(5)) as unknown;
+      if (data && typeof data === "object" && "error" in data) return STREAM_ERROR;
+    } catch {
+      // not JSON: leave it as the provider sent it
+    }
+  }
+  return block;
+}
 
 function text(value: unknown, field: string, max: number): string {
   if (typeof value !== "string" || !value.trim()) throw badRequest(`\`${field}\` must be a non-empty string.`);
@@ -129,8 +146,17 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, log
         "X-Content-Type-Options": "nosniff",
       });
       try {
-        // The provider's SSE events already match the contract (delta / done with snake_case fields).
-        for await (const chunk of response.body ?? []) res.write(chunk);
+        // The provider's SSE events already match the contract (delta / done); each event is forwarded as soon as it is complete.
+        const decoder = new TextDecoder();
+        let pending = "";
+        for await (const chunk of response.body ?? []) {
+          pending = (pending + decoder.decode(chunk, { stream: true })).replace(/\r\n/g, "\n");
+          for (let end = pending.indexOf("\n\n"); end !== -1; end = pending.indexOf("\n\n")) {
+            res.write(`${cleanEvent(pending.slice(0, end))}\n\n`);
+            pending = pending.slice(end + 2);
+          }
+        }
+        if (pending.trim()) res.write(`${cleanEvent(pending)}\n\n`);
       } catch (error) {
         if (!signal.aborted) {
           log("warn", "translate stream interrupted", { error: (error as Error).message });

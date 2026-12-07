@@ -4,6 +4,7 @@ import { type RawData, type WebSocket as ClientSocket, WebSocketServer } from "w
 import { ASR_CLOSE, ASR_LIMITS, type AsrServerMessage } from "../contract/api.ts";
 import { type TokenClaims, verifyToken } from "./auth.ts";
 import type { Catalog } from "./catalog.ts";
+import { isIP } from "node:net";
 import type { Config } from "./config.ts";
 import { clientIp, fingerprint } from "./http.ts";
 import type { RateLimiter } from "./rateLimit.ts";
@@ -325,8 +326,12 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
         return true;
       };
       const origin = req.headers.origin;
-      // React Native sends the socket URL's own origin; the gateway serves no pages, so no page can run there.
-      const own = req.headers.host ? [`http://${req.headers.host}`, `https://${req.headers.host}`] : [];
+      // React Native sends the socket URL's own origin; the gateway serves no pages, so no page can run there. The Host
+      // header is client-controlled, so trust it only for IP literals and localhost (a DNS-rebinding page has a name);
+      // a named public gateway origin belongs in ALLOWED_ORIGINS.
+      const host = req.headers.host ?? "";
+      const hostName = host.replace(/:\d+$/, "").replace(/^\[|\]$/g, "");
+      const own = isIP(hostName) || hostName === "localhost" ? [`http://${host}`, `https://${host}`] : [];
       if (origin && !config.allowedOrigins.has(origin) && !own.includes(origin) && !origin.startsWith("file://")) {
         return refuse(403, "Forbidden", "origin");
       }

@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { isIP, isIPv4 } from "node:net";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { errorBody, HttpError } from "./errors.ts";
 
@@ -77,9 +78,25 @@ export function clientIp(req: IncomingMessage, hops: number): string {
       .split(",")
       .map((entry) => entry.trim())
       .filter(Boolean);
-    if (chain.length >= hops) return chain[chain.length - hops];
+    const entry = chain.length >= hops ? chain[chain.length - hops] : "";
+    if (isIP(entry)) return addressKey(entry);
   }
-  return req.socket.remoteAddress ?? "unknown";
+  return addressKey(req.socket.remoteAddress ?? "unknown");
+}
+
+/** IPv4 as is; IPv6 by its /64 (one subscriber's block), so rotating inside it does not multiply per-address limits. */
+export function addressKey(ip: string): string {
+  const lower = ip.toLowerCase();
+  const mapped = lower.startsWith("::ffff:") ? lower.slice(7) : lower;
+  if (isIPv4(mapped)) return mapped;
+  if (isIP(lower) !== 6) return ip;
+  const [head = "", tail = ""] = lower.split("%")[0].split("::");
+  const width = (part: string) => (part ? part.split(":").reduce((n, group) => n + (group.includes(".") ? 2 : 1), 0) : 0);
+  const groups = [...(head ? head.split(":") : []), ...Array<string>(8 - width(head) - width(tail)).fill("0"), ...(tail ? tail.split(":") : [])];
+  return `${groups
+    .slice(0, 4)
+    .map((group) => parseInt(group, 16).toString(16))
+    .join(":")}::/64`;
 }
 
 /** A short keyed hash for logs: correlates abuse from one address without storing the address itself. */

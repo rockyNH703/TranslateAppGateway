@@ -4,7 +4,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { WebSocket as WsClient } from "ws";
 import { createApp } from "../src/app.ts";
 import { loadConfig } from "../src/config.ts";
-import { clientIp } from "../src/http.ts";
+import { addressKey, clientIp } from "../src/http.ts";
 import { Budget, KeyedBudget } from "../src/rateLimit.ts";
 
 // Regression tests for the 2026-12-07 security review (findings GW-01..GW-11 in the coordination ledger).
@@ -22,6 +22,7 @@ const BASE_ENV = {
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 const calls: RequestInit[] = [];
 let translateFails = false;
+let streamFails = false;
 
 const fakeFetch: typeof fetch = async (input, init = {}) => {
   const url = String(input);
@@ -30,6 +31,10 @@ const fakeFetch: typeof fetch = async (input, init = {}) => {
   if (url === "http://asr.test/v1/languages") return json({ data: [{ code: "en", name: "English", locale: "en-US", auto_detect: true }] });
   if (url === "http://tts.test/v1/languages") return json({ data: [{ code: "es", name: "Spanish", default_voice: "noa", voices: ["noa"] }] });
   if (url === "http://ai.test/v1/translate") {
+    if (streamFails)
+      return new Response('data: {"delta": "Ho"}\n\nevent: error\ndata: {"error": {"message": "internal shard 7 at 10.0.0.5"}}\n\n', {
+        headers: { "Content-Type": "text/event-stream" },
+      });
     if (translateFails) return json({ error: { code: "invalid", message: "internal detail: shard 7 at 10.0.0.5" } }, 422);
     return json({ translation: "ok", source: null, target: "es", numbers_verified: true, characters: 2 });
   }
@@ -132,6 +137,34 @@ describe("gateway security hardening", () => {
     expect(await open("https://evil.example")).toBe(403);
   });
 
+  it("does not let a DNS-rebinding page pass as the gateway's own origin (SEC-GW-019)", async () => {
+    const status = await new Promise<number | "open">((resolve) => {
+      const host = `rebind.evil.example:${port}`;
+      const ws = new WsClient(`ws://127.0.0.1:${port}/v1/asr/realtime`, ["verba.v1"], { origin: `http://${host}`, headers: { Host: host } });
+      ws.on("open", () => {
+        ws.close();
+        resolve("open");
+      });
+      ws.on("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+      ws.on("error", () => undefined);
+    });
+    expect(status).toBe(403);
+  });
+
+  it("replaces provider error events inside a translation stream with the gateway's wording (SEC-GW-011)", async () => {
+    streamFails = true;
+    const res = await fetch(`${base}/v1/translate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "text/event-stream", Authorization: `Bearer ${await session()}` },
+      body: JSON.stringify({ text: "Hi", target: "es" }),
+    });
+    streamFails = false;
+    const body = await res.text();
+    expect(body).toContain('"delta": "Ho"');
+    expect(body).toContain("upstream_unavailable");
+    expect(body).not.toContain("shard");
+  });
+
   it("does not pass provider error details to clients and never follows upstream redirects (GW-07, GW-08)", async () => {
     translateFails = true;
     const res = await post("/v1/translate", await session(), { text: "Hi", target: "es" });
@@ -187,6 +220,18 @@ describe("client address behind proxies (GW-03)", () => {
 
   it("falls back to the socket address when the chain is shorter than the trusted hops", () => {
     expect(clientIp(req("203.0.113.9"), 2)).toBe("10.0.0.2");
+  });
+
+  it("ignores a forwarded entry that is not an IP address (SEC-GW-021)", () => {
+    expect(clientIp(req("6.6.6.6, not-an-ip"), 1)).toBe("10.0.0.2");
+  });
+
+  it("keys IPv6 clients by /64 so rotating inside it does not multiply limits (SEC-GW-020)", () => {
+    expect(addressKey("2001:db8:1:2:aaaa::1")).toBe(addressKey("2001:db8:1:2:bbbb:cccc:dddd:2"));
+    expect(addressKey("2001:db8:1:2:aaaa::1")).not.toBe(addressKey("2001:db8:1:3::1"));
+    expect(addressKey("2001:db8::1")).toBe("2001:db8:0:0::/64");
+    expect(addressKey("::ffff:203.0.113.9")).toBe("203.0.113.9");
+    expect(addressKey("203.0.113.9")).toBe("203.0.113.9");
   });
 });
 

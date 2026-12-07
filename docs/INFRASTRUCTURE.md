@@ -105,12 +105,12 @@ Host firewall is off today (ufw inactive); everything except SSH binds loopback,
 ## 12. Deployment procedure
 1. Owner approval. 2. On the VM once: `deploy/vm/secrets-init.sh prod`, install the OllaLink key (see script header),
 `/etc/translateapp/deploy.conf` with `PUBLIC_HOST=translate.namahos.com`, `deploy/vm/preflight.sh prod` must pass.
-3. From the workstation: `PUBLIC_HOST=translate.namahos.com deploy/vm/push.sh prod` (packs committed code, builds the web
+3. From the workstation: `deploy/vm/push.sh prod` (packs committed code, builds the web
 app, uploads, runs `deploy.sh`: lock → backup window / disk (≥ 5.5e9 B) / memory / port checks → snapshot → build image
 (nice) → DB backup → switch `.env` → `up -d` → wait for `/healthz` + `/readyz` → auto-rollback on failure → prune old
 TranslateApp releases → compare snapshot). After health, `node src/selfcheck.ts` runs inside the gateway against the real
 database; a failure rolls back too. 4. First time: `deploy/vm/install-units.sh prod` (timers, tunnel).
-npm shortcuts in the gateway repo: `npm run deploy:translate` (= push.sh prod; needs `PUBLIC_HOST`),
+npm shortcuts in the gateway repo: `npm run deploy:translate` (= push.sh prod; the web build is same-origin, so no hostname is needed),
 `deploy:translate:staging`, `preflight:translate`, `status:translate`, `rollback:translate`, `backup:translate`,
 `restore:translate -- <dump>`, `backups:pull:translate`, `validate:deploy` (the VM ones run `/opt/translateapp/bin/*.sh`
 over SSH, which exists after the first deploy; before that run the scripts from the release dir).

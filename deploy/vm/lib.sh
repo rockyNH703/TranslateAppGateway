@@ -60,8 +60,9 @@ take_lock() { # take_lock [wait seconds]
 check_disk() { # check_disk [extra bytes needed on top of the floor]
   local avail need=$((DISK_FLOOR_BYTES + ${1:-0}))
   # Docker's data must live on / for this check to cover images and volumes.
-  [ "$(df --output=target "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo /)" | tail -1)" = / ] ||
-    die "Docker root is not on /; the disk guard would not cover it"
+  # Same filesystem device as / (a bind mount of / counts; a separate disk would need its own floor).
+  [ "$(df --output=source "$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || echo /)" | tail -1)" = "$(df --output=source / | tail -1)" ] ||
+    die "Docker root is not on the / filesystem; the disk guard would not cover it"
   avail=$(df -B1 --output=avail / | tail -1 | tr -d ' ')
   ((avail >= need)) || die "only $avail bytes free on /, need >= $need (NetSec needs 5e9)"
 }

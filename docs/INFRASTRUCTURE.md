@@ -167,7 +167,7 @@ RAM (hard caps ~600 MB) and < 1 GB disk. Deploys refuse below 5.5e9 bytes free (
 ## 20. Known limitations and open decisions
 Single gateway instance (limits in memory per process); no off-VM backups yet (B-17); alert destination (B-16); host
 firewall off (B-18); anonymous sessions without attestation (B-10); spend caps on defaults until the OllaLink plan is
-known (B-9); gateway repo has no remote (B-11); the VM disk is close to full for all apps.
+known (B-9); gateway repo: github.com/rockyNH703/TranslateAppGateway (CI green); the VM disk is close to full for all apps.
 **Verification status (2026-12-07):** gateway 60 unit/security tests and kit static checks (validate.sh, bash -n) pass
 locally; the real-Postgres SQL path, compose start-up, image build and every drill have NOT run yet (no Docker or
 Postgres on the workstation; the staging drill needs owner approval). Nothing is deployed.

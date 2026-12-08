@@ -63,3 +63,7 @@ global budget and lock everyone else out. A `budget exhausted` warning in the lo
 to act on. Rejected requests (401/403/413/429) are logged with a keyed fingerprint of the address, never the address.
 Strong per-device limits need platform attestation (Play Integrity, App Attest, reCAPTCHA Enterprise / App Check on
 web) before `/v1/session` issues a token: an owner decision for production.
+
+## Product specification
+Scope, features, status and design for all five clients live in the master repo: PROJECT_SPEC.md and DESIGN_SYSTEM.md in
+[TranslateAppWebWinMacos](https://github.com/rockyNH703/TranslateAppWebWinMacos). The wire contract is `contract/api.ts` here.

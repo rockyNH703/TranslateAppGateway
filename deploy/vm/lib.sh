@@ -151,9 +151,9 @@ render_edge() {
 
 # Waits for the edge (and through it the gateway) to answer; returns non-zero on timeout.
 wait_healthy() {
-  local host i
+  local host
   host=$(sed -n 's/^PUBLIC_HOST=//p' "$APP_DIR/.env")
-  for i in $(seq 1 30); do
+  for _ in $(seq 1 30); do
     if curl -fsS -m 3 -H "Host: $host" "http://127.0.0.1:$EDGE_PORT/healthz" >/dev/null &&
       curl -fsS -m 3 -H "Host: $host" "http://127.0.0.1:$EDGE_PORT/readyz" >/dev/null; then
       return 0

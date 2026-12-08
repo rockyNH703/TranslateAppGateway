@@ -40,6 +40,7 @@ async function mapFailure(response: Response, log: Logger, url: string): Promise
   if (status === 413) return new HttpError(413, "payload_too_large", "The request is too large.");
   if (status === 429 || status === 503) {
     const retry = Number(response.headers.get("retry-after")) || 5;
+    log("warn", "provider busy", { url: new URL(url).host, status, code: code?.slice(0, 40), retry_after: retry }); // capacity tracking
     return new HttpError(503, "busy", "The AI service is busy. Try again shortly.", retry);
   }
   if (status === 401 || status === 403) log("error", "provider rejected the gateway credentials", { url: new URL(url).host, status });

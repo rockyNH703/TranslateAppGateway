@@ -59,10 +59,27 @@ global: per-IP rate limits on sessions, requests, TTS and ASR connects; at most 
 sockets per IP; audio accepted at up to 1.5x real time; and hourly provider budgets (`TRANSLATE_CHARS_PER_HOUR`,
 `TTS_CHARS_PER_HOUR`) after which the gateway answers `503 busy`. Each address also has its own hourly share
 (`TRANSLATE_CHARS_PER_IP_PER_HOUR`, `TTS_CHARS_PER_IP_PER_HOUR`, answered with 429), so one address cannot spend the
-global budget and lock everyone else out. A `budget exhausted` warning in the logs is the alert
+global budget and lock everyone else out, and each client (session `client_id`) its own share of that
+(`TRANSLATE_CHARS_PER_CLIENT_PER_HOUR`, `TTS_CHARS_PER_CLIENT_PER_HOUR`, 429), so one user behind a shared NAT cannot
+use up the address's share. A `budget exhausted` warning in the logs is the alert
 to act on. Rejected requests (401/403/413/429) are logged with a keyed fingerprint of the address, never the address.
 Strong per-device limits need platform attestation (Play Integrity, App Attest, reCAPTCHA Enterprise / App Check on
 web) before `/v1/session` issues a token: an owner decision for production.
+
+## Latency and caching
+
+- Identical translations (same source or auto, target and text) and identical TTS requests (voice, format, language,
+  design instructions, text) are answered from a bounded in-memory LRU for 24 h: translations up to 5000 entries / 8 MB,
+  audio up to 32 MB (only clips under 1 MB). A hit still needs a valid token and passes the per-minute rate limits, but
+  calls no provider and spends no hourly budget. Concurrent identical translations share one provider call; one caller
+  leaving does not cancel it for the others. Keys are SHA-256 hashes; text and audio are never written to disk or logs.
+- The language catalog loads at startup and refreshes in the background every 5 minutes (TTL 10), so no request waits
+  for the ~800 ms catalog round trip.
+- `Server-Timing: gw;dur=<ms>, provider;dur=<ms>` on translate (JSON and SSE), TTS and languages (exposed to allowed
+  browser origins): `gw` is the gateway's time until the headers, `provider` the provider's share of it (the whole
+  answer for JSON, time to first byte for SSE and audio; 0 on a cache hit). The request log line carries the same
+  `upstream_ms` and `cache` (`hit`, `shared`, `miss`).
+- `npm run loadtest` drives the real gateway against a local mock provider (no network); see INFRASTRUCTURE.md §19.
 
 ## Product specification
 Scope, features, status and design for all five clients live in the master repo: PROJECT_SPEC.md and DESIGN_SYSTEM.md in

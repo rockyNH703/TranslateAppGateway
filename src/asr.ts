@@ -75,7 +75,9 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
     let upstream: WebSocket | null = null;
     let upstreamReady = false;
     let readySent = false;
+    let readyMs: number | null = null;
     let wantedLocale: string | null = null;
+    let languagePending = false; // the requested language is still being looked up; ready waits for it
     let partial = "";
     let utterance = 1;
     let dropped = 0;
@@ -105,6 +107,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
     const sendReady = () => {
       if (readySent) return;
       readySent = true;
+      readyMs = Date.now() - startedAt;
       send({ type: "ready", sample_rate: 16000, format: "pcm16", language: wantedLocale });
     };
 
@@ -129,7 +132,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
         return;
       }
       lastAudioAt = Date.now();
-      if (!upstreamReady) {
+      if (!upstreamReady || languagePending) {
         if (pending.length >= MAX_PENDING_FRAMES) pending.shift();
         pending.push(base64);
         return;
@@ -141,25 +144,43 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
       upstreamSend({ type: "input_audio_buffer.append", audio: base64 });
     };
 
-    /** Never rejects: it runs detached, and an unhandled rejection would stop the process. */
+    const flushPending = () => {
+      for (const frame of pending.splice(0)) upstreamSend({ type: "input_audio_buffer.append", audio: frame });
+    };
+
+    /** Once the provider session exists and the language is known: apply it (ready follows session.updated), then the queued audio. */
+    const startProviderSession = () => {
+      if (wantedLocale) upstreamSend({ type: "session.update", session: { language: wantedLocale } });
+      else sendReady();
+      flushPending();
+    };
+
+    /**
+     * Never rejects: it runs detached, and an unhandled rejection would stop the process. When the provider is already
+     * ready, applies the result at once.
+     */
     const setLanguage = async (language: string | null) => {
-      let locale: string | null;
+      const initial = languagePending;
+      let changed = false;
       try {
-        locale = await resolveLocale(language);
+        const locale = await resolveLocale(language);
+        if (language && !locale) {
+          send({ type: "error", code: "unsupported_language", message: "Speech recognition does not support this language; using auto-detect." });
+        } else {
+          wantedLocale = locale;
+          changed = locale !== null;
+        }
       } catch {
         send({ type: "error", code: "upstream_unavailable", message: "Could not check the language; using auto-detect." });
-        return;
       }
-      if (language && !locale) {
-        send({ type: "error", code: "unsupported_language", message: "Speech recognition does not support this language; using auto-detect." });
-        return;
-      }
-      wantedLocale = locale;
-      if (locale && upstreamReady) upstreamSend({ type: "session.update", session: { language: locale } });
+      languagePending = false;
+      if (!upstreamReady) return; // session.created applies it
+      if (initial) startProviderSession();
+      else if (changed) upstreamSend({ type: "session.update", session: { language: wantedLocale } });
     };
 
     const openProvider = () => {
-      // The client may have left while the language was resolving; opening now would leak a provider slot.
+      // The client may have left during authentication; opening now would leak a provider slot.
       if (client.readyState !== client.OPEN) return;
       try {
         upstream = openUpstream(config.upstream.asrWs, config.ollalinkKey);
@@ -178,9 +199,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
         switch (message.type) {
           case "session.created":
             upstreamReady = true;
-            if (wantedLocale) upstreamSend({ type: "session.update", session: { language: wantedLocale } });
-            else sendReady();
-            for (const frame of pending.splice(0)) upstreamSend({ type: "input_audio_buffer.append", audio: frame });
+            if (!languagePending) startProviderSession(); // otherwise setLanguage starts it when the lookup ends
             break;
           case "session.updated":
             sendReady();
@@ -233,7 +252,10 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
       perClient.set(token.sub, (perClient.get(token.sub) ?? 0) + 1);
       lastAudioAt = Date.now();
       log("info", "asr session start", { platform: token.plt, active });
-      void setLanguage(requestedLanguage).then(openProvider);
+      // The provider handshake (TLS + WebSocket + session.created) and the language lookup run in parallel.
+      languagePending = true;
+      openProvider();
+      void setLanguage(requestedLanguage);
     };
 
     const onMessage = (data: RawData, isBinary: boolean) => {
@@ -309,7 +331,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
         const left = (perClient.get(claims.sub) ?? 1) - 1;
         if (left > 0) perClient.set(claims.sub, left);
         else perClient.delete(claims.sub);
-        log("info", "asr session end", { seconds: Math.round((Date.now() - startedAt) / 1000), dropped, active });
+        log("info", "asr session end", { seconds: Math.round((Date.now() - startedAt) / 1000), ready_ms: readyMs, dropped, active });
       }
     });
 

@@ -48,6 +48,9 @@ const app = createApp(loadConfig({ ...BASE_ENV, TRANSLATE_CHARS_PER_HOUR: "100",
 });
 let base = "";
 let port = 0;
+// Identical translations are served from the gateway's cache; tests that exercise the provider send a new text each time.
+let seq = 0;
+const fresh = (text = "Hi") => `${text} ${++seq}`;
 
 async function session(): Promise<string> {
   const res = await fetch(`${base}/v1/session`, {
@@ -158,7 +161,7 @@ describe("gateway security hardening", () => {
       const res = await fetch(`${base}/v1/translate`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Accept: "text/event-stream", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ text: "Hi", target: "es" }),
+        body: JSON.stringify({ text: fresh(), target: "es" }),
       });
       streamBody = null;
       return res.text();
@@ -225,7 +228,7 @@ describe("gateway security hardening", () => {
     const token = await session();
     const reply = async (source: unknown, target: unknown) => {
       translateBody = { translation: "Hola", source, target, numbers_verified: true, characters: 2 };
-      const res = await post("/v1/translate", token, { text: "Hi", target: "es" });
+      const res = await post("/v1/translate", token, { text: fresh(), target: "es" });
       translateBody = null;
       return (await res.json()) as { source: unknown; target: unknown };
     };
@@ -236,7 +239,7 @@ describe("gateway security hardening", () => {
 
   it("does not pass provider error details to clients and never follows upstream redirects (GW-07, GW-08)", async () => {
     translateFails = true;
-    const res = await post("/v1/translate", await session(), { text: "Hi", target: "es" });
+    const res = await post("/v1/translate", await session(), { text: fresh(), target: "es" });
     translateFails = false;
     const body = await res.text();
     expect(res.status).toBe(400);
@@ -247,7 +250,7 @@ describe("gateway security hardening", () => {
 
   it("stops calling the provider once the hourly translation budget is spent (GW-02)", async () => {
     const token = await session();
-    const send = () => post("/v1/translate", token, { text: "a".repeat(10), target: "es" });
+    const send = () => post("/v1/translate", token, { text: String(++seq).padStart(10, "a"), target: "es" });
     // Earlier tests spent part of the budget; spend the rest, then the next request must not reach the provider.
     let res = await send();
     for (let i = 0; i < 20 && res.status === 200; i++) res = await send();

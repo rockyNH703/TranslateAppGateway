@@ -54,7 +54,7 @@ export function applyCors(req: IncomingMessage, res: ServerResponse, allowed: Se
   if (origin && allowed.has(origin)) {
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Vary", "Origin");
-    res.setHeader("Access-Control-Expose-Headers", "X-Voice, Retry-After");
+    res.setHeader("Access-Control-Expose-Headers", "X-Voice, Retry-After, Server-Timing");
   }
   if (req.method !== "OPTIONS") return false;
   if (origin && allowed.has(origin)) {

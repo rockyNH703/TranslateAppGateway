@@ -3,6 +3,8 @@ import type { Config } from "./config.ts";
 import type { Upstream } from "./upstream.ts";
 
 const TTL_MS = 10 * 60_000;
+/** Background refresh period: half the TTL, so one failed refresh still leaves a valid entry until the next try. */
+export const CATALOG_REFRESH_MS = TTL_MS / 2;
 
 /** App codes ("pt-BR", "zh-Hans", "en-US") map to the provider's base code ("pt", "zh", "en"). */
 export function normalizeCode(code: string): string {
@@ -18,6 +20,8 @@ export interface Catalog {
   languages(): Promise<LanguageInfo[]>;
   voices(): Promise<Voice[]>;
   language(code: string): Promise<LanguageInfo | undefined>;
+  /** Reloads both lists in the background; a list is replaced only when its load succeeds (requests never wait). */
+  refresh(): Promise<void>;
 }
 
 /** Merges the three providers' language lists into one, cached for ten minutes (a failed load is not cached). */
@@ -86,10 +90,18 @@ export function createCatalog(config: Config, upstream: Upstream): Catalog {
     return value;
   }
 
+  async function renew<T>(set: (c: { at: number; value: Promise<T> }) => void, load: () => Promise<T>): Promise<void> {
+    const value = await load();
+    set({ at: Date.now(), value: Promise.resolve(value) });
+  }
+
   const languages = () => cached(() => languagesCache, (c) => (languagesCache = c), loadLanguages);
   return {
     languages,
     voices: () => cached(() => voicesCache, (c) => (voicesCache = c), loadVoices),
+    async refresh() {
+      await Promise.all([renew((c) => (languagesCache = c), loadLanguages), renew((c) => (voicesCache = c), loadVoices)]);
+    },
     async language(code) {
       const base = normalizeCode(code);
       return (await languages()).find((l) => l.code === base);

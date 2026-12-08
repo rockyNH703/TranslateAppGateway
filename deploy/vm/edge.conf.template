@@ -11,6 +11,9 @@ server_tokens off;
 map $http_upgrade $connection_upgrade { default upgrade; "" close; }
 # Only cloudflared (on 127.0.0.1) reaches this port, so CF-Connecting-IP is the real client (D-016).
 map $http_cf_connecting_ip $client_ip { default $http_cf_connecting_ip; "" $remote_addr; }
+# index.html (`/` and every SPA fallback) is revalidated on each load, so a deploy never leaves browsers on a stale index
+# that points at removed hashed assets. An empty value adds no header (assets keep `expires`, the API its own no-store).
+map $uri $index_cache_control { /index.html "no-cache"; default ""; }
 
 # Unknown Host headers (DNS rebinding, scanners) get nothing (SEC-GW-019).
 server {
@@ -34,6 +37,10 @@ server {
   add_header Referrer-Policy no-referrer always;
   add_header Permissions-Policy "microphone=(self), camera=(), geolocation=()" always;
   add_header X-Frame-Options DENY always;
+  add_header Cache-Control $index_cache_control always;
+  # The gateway sends these too (for clients that reach it directly); behind the edge only the edge's copy is sent.
+  proxy_hide_header X-Content-Type-Options;
+  proxy_hide_header Referrer-Policy;
 
   location = /healthz { proxy_pass http://$gateway/healthz; access_log off; }
   # Readiness pings the database: answered only for local checks (no CF-Connecting-IP), never from the internet.

@@ -1,15 +1,18 @@
 import { createServer, type Server } from "node:http";
 import { createAsrRelay, type OpenUpstream } from "./asr.ts";
-import { createCatalog } from "./catalog.ts";
+import { LruCache } from "./cache.ts";
+import { CATALOG_REFRESH_MS, createCatalog } from "./catalog.ts";
 import type { Config } from "./config.ts";
 import { applyCors, clientIp, fingerprint, sendError, sendJson } from "./http.ts";
 import { createPersistence } from "./persistence.ts";
 import { Budget, KeyedBudget, RateLimiter } from "./rateLimit.ts";
-import { createRoutes } from "./routes.ts";
+import { type CachedAudio, createRoutes, type RequestTiming } from "./routes.ts";
 import type { Store } from "./store.ts";
+import type { TranslateResponse } from "../contract/api.ts";
 import { createUpstream, type Logger } from "./upstream.ts";
 
 const DRAIN_MS = 8_000; // in-flight requests get this long after SIGTERM before connections are cut
+const CACHE_TTL_MS = 24 * 3_600_000;
 
 export interface AppOptions {
   fetchImpl?: typeof fetch;
@@ -23,7 +26,7 @@ export interface AppOptions {
 
 export interface App {
   server: Server;
-  /** Restores persisted budgets; call before listening. */
+  /** Restores persisted budgets and starts loading the language catalog (kept warm in the background); call before listening. */
   init: () => Promise<void>;
   /** Hands over a database that became reachable after startup. */
   attachStore: (store: Store) => Promise<void>;
@@ -53,15 +56,27 @@ export function createApp(config: Config, options: AppOptions = {}): App {
     ttsChars: new Budget(config.limits.ttsCharsPerHour),
     translateCharsPerIp: new KeyedBudget(config.limits.translateCharsPerIpPerHour),
     ttsCharsPerIp: new KeyedBudget(config.limits.ttsCharsPerIpPerHour),
+    translateCharsPerClient: new KeyedBudget(config.limits.translateCharsPerClientPerHour),
+    ttsCharsPerClient: new KeyedBudget(config.limits.ttsCharsPerClientPerHour),
+  };
+  // Identical requests within a day are answered from memory: no provider call, no budget spent. Never on disk or in logs.
+  const caches = {
+    translations: new LruCache<TranslateResponse>(5_000, 8 * 1024 * 1024, CACHE_TTL_MS),
+    speech: new LruCache<CachedAudio>(10_000, 32 * 1024 * 1024, CACHE_TTL_MS),
   };
   const asrConnects = new RateLimiter(config.limits.asrConnectsPerClientPerMinute);
   const asrConnectsPerIp = new RateLimiter(config.limits.asrConnectsPerIpPerMinute);
-  const handle = createRoutes({ config, catalog, upstream, limiters, budgets, log });
+  const handle = createRoutes({ config, catalog, upstream, limiters, budgets, caches, log });
   const persistence = createPersistence(
     options.store ?? null,
     {
       global: { translate: budgets.translateChars, tts: budgets.ttsChars },
-      perIp: { translate_ip: budgets.translateCharsPerIp, tts_ip: budgets.ttsCharsPerIp },
+      perIp: {
+        translate_ip: budgets.translateCharsPerIp,
+        tts_ip: budgets.ttsCharsPerIp,
+        translate_client: budgets.translateCharsPerClient,
+        tts_client: budgets.ttsCharsPerClient,
+      },
     },
     log,
     { required: options.storeRequired },
@@ -78,12 +93,14 @@ export function createApp(config: Config, options: AppOptions = {}): App {
   const tag = (ip: string) => fingerprint(config.tokenSecret, ip);
 
   const sweep = setInterval(() => {
-    for (const limiter of [...Object.values(limiters), asrConnects, asrConnectsPerIp, budgets.translateCharsPerIp, budgets.ttsCharsPerIp]) limiter.sweep();
+    for (const limiter of [...Object.values(limiters), asrConnects, asrConnectsPerIp, ...Object.values(budgets), ...Object.values(caches)]) {
+      if ("sweep" in limiter) limiter.sweep();
+    }
   }, 60_000);
   sweep.unref();
 
   const server = createServer(async (req, res) => {
-    const started = performance.now();
+    const timing: RequestTiming = { started: performance.now() };
     let status = 200;
     try {
       if (applyCors(req, res, config.allowedOrigins)) {
@@ -97,14 +114,16 @@ export function createApp(config: Config, options: AppOptions = {}): App {
         status = res.statusCode;
         return;
       }
-      await handle(req, res);
+      await handle(req, res, timing);
       status = res.statusCode;
     } catch (error) {
       if (!(error instanceof Error && error.name === "HttpError")) log("error", "unhandled request error", { error: (error as Error)?.message });
       status = sendError(res, error);
     } finally {
       const path = (req.url ?? "/").split("?")[0];
-      const fields: Record<string, unknown> = { method: req.method, path, status, ms: Math.round(performance.now() - started) };
+      const fields: Record<string, unknown> = { method: req.method, path, status, ms: Math.round(performance.now() - timing.started) };
+      if (timing.upstreamMs !== undefined) fields.upstream_ms = Math.round(timing.upstreamMs);
+      if (timing.cache) fields.cache = timing.cache;
       // Security events carry a keyed address fingerprint so abuse can be traced without logging addresses.
       const security = status === 401 || status === 403 || status === 413 || status === 429;
       if (security) {
@@ -129,13 +148,24 @@ export function createApp(config: Config, options: AppOptions = {}): App {
     socket.destroy();
   });
 
+  let keepWarm: ReturnType<typeof setInterval> | null = null;
+  const warmFailed = (error: unknown) => log("warn", "language catalog refresh failed", { error: (error as Error)?.message });
+
   return {
     server,
-    init: () => persistence.restore(),
+    init: async () => {
+      await persistence.restore();
+      // Start the catalog load now (requests that arrive meanwhile join it) and refresh it before it expires, so no
+      // user request waits for the provider round trip (~800 ms cold).
+      Promise.all([catalog.languages(), catalog.voices()]).catch(warmFailed);
+      keepWarm ??= setInterval(() => catalog.refresh().catch(warmFailed), CATALOG_REFRESH_MS);
+      keepWarm.unref();
+    },
     attachStore: (store) => persistence.attach(store),
     // Graceful: stop accepting, let in-flight requests finish (bounded), end live speech sessions, flush budgets.
     close: async () => {
       clearInterval(sweep);
+      if (keepWarm) clearInterval(keepWarm);
       asr.close();
       const closed = new Promise<void>((resolve) => server.close(() => resolve()));
       server.closeIdleConnections();

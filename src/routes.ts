@@ -1,6 +1,7 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Platform, SessionResponse, TranslateResponse } from "../contract/api.ts";
 import { bearerToken, PLATFORMS, signToken, type TokenClaims, verifyToken } from "./auth.ts";
+import { cacheKey, type LruCache, SingleFlight } from "./cache.ts";
 import { type Catalog, normalizeCode } from "./catalog.ts";
 import type { Config } from "./config.ts";
 import { badRequest, errorBody, HttpError } from "./errors.ts";
@@ -21,6 +22,30 @@ export interface Budgets {
   ttsChars: Budget;
   translateCharsPerIp: KeyedBudget;
   ttsCharsPerIp: KeyedBudget;
+  translateCharsPerClient: KeyedBudget;
+  ttsCharsPerClient: KeyedBudget;
+}
+
+/** Finished TTS audio, replayed byte for byte on a hit. */
+export interface CachedAudio {
+  body: Buffer;
+  contentType: string;
+  voice: string;
+}
+
+export interface Caches {
+  translations: LruCache<TranslateResponse>;
+  speech: LruCache<CachedAudio>;
+}
+
+/** Filled by the routes for the request log (app.ts) and the Server-Timing header. */
+export interface RequestTiming {
+  /** performance.now() when the request arrived. */
+  started: number;
+  /** Provider time: the whole answer for JSON, time to the first byte (response headers) for streams. */
+  upstreamMs?: number;
+  /** hit: served from the cache; shared: joined an identical in-flight provider call; miss: called the provider. */
+  cache?: "hit" | "shared" | "miss";
 }
 
 interface Deps {
@@ -29,6 +54,7 @@ interface Deps {
   upstream: Upstream;
   limiters: Limiters;
   budgets: Budgets;
+  caches: Caches;
   log: Logger;
 }
 
@@ -37,6 +63,27 @@ const DESIGN_INSTRUCTIONS = "A calm, clear, natural speaking voice.";
 const STREAM_ERROR = `event: error\ndata: ${JSON.stringify(errorBody("upstream_unavailable", "The translation stream was interrupted."))}`;
 
 const MAX_STREAM_EVENT_CHARS = 256 * 1024; // far above any real delta or final result
+const MAX_CACHED_AUDIO_BYTES = 1024 * 1024; // longer audio is streamed but not kept
+
+const round = (ms: number) => Math.round(ms * 10) / 10;
+
+/** `gw` is the gateway's whole time until the header is sent (provider included); `provider` is the provider's part. */
+function serverTiming(timing: RequestTiming): Record<string, string> {
+  return { "Server-Timing": `gw;dur=${round(performance.now() - timing.started)}, provider;dur=${timing.upstreamMs ?? 0}` };
+}
+
+/** Awaits a provider call and records how long it took. */
+async function timed<T>(timing: RequestTiming, call: () => Promise<T>): Promise<T> {
+  const start = performance.now();
+  try {
+    return await call();
+  } finally {
+    timing.upstreamMs = round(performance.now() - start);
+  }
+}
+
+/** Approximate heap cost of a cached translation (UTF-16 strings plus object overhead). */
+const resultBytes = (key: string, result: TranslateResponse) => (key.length + JSON.stringify(result).length) * 2 + 128;
 
 /** What a TranslateResponse needs besides the provider's answer. */
 interface ResultContext {
@@ -110,7 +157,9 @@ function limit(limiter: RateLimiter, key: string): void {
   if (wait > 0) throw new HttpError(429, "rate_limited", "Too many requests. Slow down and retry.", wait);
 }
 
-export function createRoutes({ config, catalog, upstream, limiters, budgets, log }: Deps) {
+export function createRoutes({ config, catalog, upstream, limiters, budgets, caches, log }: Deps) {
+  const translateFlights = new SingleFlight<TranslateResponse>();
+
   /** Global provider-spend ceiling: once spent, answer busy instead of calling the provider. */
   function spend(budget: Budget, amount: number, name: string): void {
     const wait = budget.spend(amount);
@@ -119,10 +168,17 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, log
     throw new HttpError(503, "busy", "The service is at its usage limit. Try again later.", wait);
   }
 
-  /** Per-address share of the provider budget: a 429 for that address only. */
-  function spendPerIp(budget: KeyedBudget, ip: string, amount: number): void {
-    const wait = budget.spend(ip, amount);
+  /** Per-client or per-address share of the provider budget: a 429 for that key only. */
+  function spendShare(budget: KeyedBudget, key: string, amount: number): void {
+    const wait = budget.spend(key, amount);
     if (wait > 0) throw new HttpError(429, "rate_limited", "Usage limit reached for now. Try again later.", wait);
+  }
+
+  /** Only provider calls spend budgets: cache hits and shared in-flight calls are free (they still passed the rate limits). */
+  function spendChars(perClient: KeyedBudget, perIp: KeyedBudget, global: Budget, name: string, claims: TokenClaims, ip: string, amount: number): void {
+    spendShare(perClient, claims.sub, amount);
+    spendShare(perIp, ip, amount);
+    spend(global, amount, name);
   }
 
   function authenticate(req: IncomingMessage): TokenClaims {
@@ -165,70 +221,103 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, log
     return language.code;
   }
 
-  async function translate(req: IncomingMessage, res: ServerResponse, ip: string) {
+  /** One provider call for a JSON translation; the result is cached for identical later requests. */
+  async function fetchTranslation(key: string, body: object, context: ResultContext, signal: AbortSignal): Promise<TranslateResponse> {
+    const data = (await upstream.json(`${config.upstream.ai}/v1/translate`, { body, signal })) as Record<string, unknown>;
+    if (typeof data.translation !== "string") throw new HttpError(502, "upstream_unavailable", "The AI service sent an unexpected answer.");
+    const result = Object.freeze(translateResult(data, data.translation, context));
+    caches.translations.set(key, result, resultBytes(key, result));
+    return result;
+  }
+
+  const sseHeaders = (timing: RequestTiming) => ({
+    "Content-Type": "text/event-stream; charset=utf-8",
+    "Cache-Control": "no-store",
+    Connection: "keep-alive",
+    "X-Accel-Buffering": "no",
+    "X-Content-Type-Options": "nosniff",
+    ...serverTiming(timing),
+  });
+
+  async function translate(req: IncomingMessage, res: ServerResponse, claims: TokenClaims, ip: string, timing: RequestTiming) {
     const body = await readJson(req, 32 * 1024);
     const input = text(body.text, "text", 5000);
     const target = await translateCode(text(body.target, "target", 20), "target");
     const sourceRaw = optional(body.source, "source", 20);
     const source = sourceRaw && sourceRaw !== "auto" ? await translateCode(sourceRaw, "source") : undefined;
     const stream = (req.headers.accept ?? "").includes("text/event-stream");
-    const upstreamBody = { text: input, target, ...(source ? { source } : {}), ...(stream ? { stream: true } : {}) };
-    spendPerIp(budgets.translateCharsPerIp, ip, input.length);
-    spend(budgets.translateChars, input.length, "translate");
+    const upstreamBody = { text: input, target, ...(source ? { source } : {}) };
+    // Per client: a shared cache would let anyone confirm, by timing, that someone else translated an exact text.
+    const key = cacheKey([claims.sub, source ?? "auto", target, input]);
     const codes = new Set((await catalog.languages()).filter((l) => l.translate).map((l) => l.code)); // cached catalog
     const context: ResultContext = { target, inputLength: input.length, codes };
     const signal = clientAbort(res);
-    const url = `${config.upstream.ai}/v1/translate`;
 
-    if (stream) {
-      const response = await upstream.raw(url, { body: upstreamBody, signal, accept: "text/event-stream" });
-      res.writeHead(200, {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-store",
-        Connection: "keep-alive",
-        "X-Accel-Buffering": "no",
-        "X-Content-Type-Options": "nosniff",
-      });
-      try {
-        // The provider's SSE events already match the contract (delta / done); each event is forwarded as soon as it is complete.
-        const decoder = new TextDecoder();
-        let pending = "";
-        let ended = false; // a done or error event has been sent; later provider events are ignored
-        const forward = (block: string) => {
-          if (ended) return;
-          const event = cleanEvent(block, context);
-          if (!event) return;
-          ended = event === STREAM_ERROR || event.startsWith('data: {"done":true');
-          res.write(`${event}\n\n`);
-        };
-        // CRLF, CR and LF all end lines; a CR at the end of a chunk waits, its LF may be in the next one.
-        const normalise = (text: string) => text.replace(/\r\n?/g, "\n");
-        for await (const chunk of response.body ?? []) {
-          pending += decoder.decode(chunk, { stream: true });
-          const heldCr = pending.endsWith("\r");
-          pending = normalise(heldCr ? pending.slice(0, -1) : pending) + (heldCr ? "\r" : "");
-          for (let end = pending.indexOf("\n\n"); end !== -1; end = pending.indexOf("\n\n")) {
-            forward(pending.slice(0, end));
-            pending = pending.slice(end + 2);
-          }
-          if (ended || pending.length > MAX_STREAM_EVENT_CHARS) break; // stops reading the provider stream
-        }
-        if (!ended && pending.length <= MAX_STREAM_EVENT_CHARS && pending.trim()) forward(normalise(pending));
-        // Truncated, oversized or never finished: clients always get a definite end.
-        if (!ended && !signal.aborted) forward(STREAM_ERROR);
-      } catch (error) {
-        if (!signal.aborted) {
-          log("warn", "translate stream interrupted", { error: (error as Error).message });
-          res.write(`event: error\ndata: ${JSON.stringify(errorBody("upstream_unavailable", "The translation stream was interrupted."))}\n\n`);
-        }
-      }
-      res.end();
+    let result = caches.translations.get(key);
+    if (result) {
+      timing.cache = "hit";
+      timing.upstreamMs = 0;
+    } else if (!stream || translateFlights.has(key)) {
+      // JSON requests, and streams that find an identical JSON call in flight, share one provider call.
+      timing.cache = translateFlights.has(key) ? "shared" : "miss";
+      if (timing.cache === "miss") spendChars(budgets.translateCharsPerClient, budgets.translateCharsPerIp, budgets.translateChars, "translate", claims, ip, input.length);
+      result = await timed(timing, () => translateFlights.run(key, signal, (shared) => fetchTranslation(key, upstreamBody, context, shared)));
+    }
+    if (result) {
+      if (!stream) return sendJson(res, 200, result, serverTiming(timing));
+      // The same events a provider stream produces, in one write: the whole text as one delta, then the final result.
+      res.writeHead(200, sseHeaders(timing));
+      res.end(`data: ${JSON.stringify({ delta: result.translation })}\n\ndata: ${JSON.stringify({ done: true, ...result })}\n\n`);
       return;
     }
 
-    const data = (await upstream.json(url, { body: upstreamBody, signal })) as Record<string, unknown>;
-    if (typeof data.translation !== "string") throw new HttpError(502, "upstream_unavailable", "The AI service sent an unexpected answer.");
-    sendJson(res, 200, translateResult(data, data.translation, context));
+    timing.cache = "miss";
+    spendChars(budgets.translateCharsPerClient, budgets.translateCharsPerIp, budgets.translateChars, "translate", claims, ip, input.length);
+    const response = await timed(timing, () =>
+      upstream.raw(`${config.upstream.ai}/v1/translate`, { body: { ...upstreamBody, stream: true }, signal, accept: "text/event-stream" }),
+    );
+    res.writeHead(200, sseHeaders(timing));
+    try {
+      // The provider's SSE events already match the contract (delta / done); each event is forwarded as soon as it is complete.
+      const decoder = new TextDecoder();
+      let pending = "";
+      let ended = false; // a done or error event has been sent; later provider events are ignored
+      const forward = (block: string) => {
+        if (ended) return;
+        const event = cleanEvent(block, context);
+        if (!event) return;
+        const done = event.startsWith('data: {"done":true');
+        ended = done || event === STREAM_ERROR;
+        res.write(`${event}\n\n`);
+        if (done) {
+          // The final event carries the whole translation, rebuilt from contract fields, so it is safe to replay.
+          const { done: _, ...final } = JSON.parse(event.slice(6)) as TranslateResponse & { done: true };
+          const frozen = Object.freeze(final);
+          caches.translations.set(key, frozen, resultBytes(key, frozen));
+        }
+      };
+      // CRLF, CR and LF all end lines; a CR at the end of a chunk waits, its LF may be in the next one.
+      const normalise = (text: string) => text.replace(/\r\n?/g, "\n");
+      for await (const chunk of response.body ?? []) {
+        pending += decoder.decode(chunk, { stream: true });
+        const heldCr = pending.endsWith("\r");
+        pending = normalise(heldCr ? pending.slice(0, -1) : pending) + (heldCr ? "\r" : "");
+        for (let end = pending.indexOf("\n\n"); end !== -1; end = pending.indexOf("\n\n")) {
+          forward(pending.slice(0, end));
+          pending = pending.slice(end + 2);
+        }
+        if (ended || pending.length > MAX_STREAM_EVENT_CHARS) break; // stops reading the provider stream
+      }
+      if (!ended && pending.length <= MAX_STREAM_EVENT_CHARS && pending.trim()) forward(normalise(pending));
+      // Truncated, oversized or never finished: clients always get a definite end.
+      if (!ended && !signal.aborted) forward(STREAM_ERROR);
+    } catch (error) {
+      if (!signal.aborted) {
+        log("warn", "translate stream interrupted", { error: (error as Error).message });
+        res.write(`event: error\ndata: ${JSON.stringify(errorBody("upstream_unavailable", "The translation stream was interrupted."))}\n\n`);
+      }
+    }
+    res.end();
   }
 
   async function voices(url: URL, res: ServerResponse) {
@@ -238,7 +327,7 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, log
     sendJson(res, 200, { data: code ? all.filter((v) => v.languages.includes(code)) : all });
   }
 
-  async function tts(req: IncomingMessage, res: ServerResponse, claims: TokenClaims, ip: string) {
+  async function tts(req: IncomingMessage, res: ServerResponse, claims: TokenClaims, ip: string, timing: RequestTiming) {
     limit(limiters.ttsPerIp, ip);
     limit(limiters.ttsPerClient, claims.sub);
     const body = await readJson(req, 32 * 1024);
@@ -254,33 +343,58 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, log
     if (requestedVoice && !language.tts.voices.includes(requestedVoice)) {
       throw badRequest(`Voice "${requestedVoice}" does not speak ${language.name}. GET /v1/tts/voices?language=${language.code} lists the voices.`);
     }
-    spendPerIp(budgets.ttsCharsPerIp, ip, input.length);
-    spend(budgets.ttsChars, input.length, "tts");
     const voice = requestedVoice ?? language.tts.default_voice ?? "design";
     const design = voice === "design";
     const upstreamBody = { input, voice, ...(design ? { instructions: instructions ?? DESIGN_INSTRUCTIONS } : {}) };
-    const route = format === "wav" ? "/tts" : "/v1/audio/speech";
-    const response = await upstream.raw(`${config.upstream.tts}${route}`, {
-      body: upstreamBody,
-      // The design voice (VoxCPM2) loads on demand and can take ~35 s on a cold start.
-      timeoutMs: design ? 90_000 : 30_000,
-      signal: clientAbort(res),
-      accept: format === "wav" ? "audio/wav" : "audio/mpeg",
-    });
-    const headers: Record<string, string> = {
-      "Content-Type": format === "wav" ? "audio/wav" : "audio/mpeg",
+    const contentType = format === "wav" ? "audio/wav" : "audio/mpeg";
+    const audioHeaders = (length: string | null): Record<string, string> => ({
+      "Content-Type": contentType,
       "Cache-Control": "no-store",
       "X-Content-Type-Options": "nosniff",
       "X-Voice": voice,
-    };
-    const length = response.headers.get("content-length");
-    if (length) headers["Content-Length"] = length;
-    res.writeHead(200, headers);
-    for await (const chunk of response.body ?? []) res.write(chunk);
+      ...(length ? { "Content-Length": length } : {}),
+      ...serverTiming(timing),
+    });
+    // Everything that shapes the audio: voice, format, language and, for the design voice, its instructions.
+    const key = cacheKey([claims.sub, voice, format, language.code, upstreamBody]); // per client, as for translations
+    const hit = caches.speech.get(key);
+    if (hit) {
+      timing.cache = "hit";
+      timing.upstreamMs = 0;
+      res.writeHead(200, { ...audioHeaders(String(hit.body.length)), "Content-Type": hit.contentType, "X-Voice": hit.voice });
+      res.end(hit.body);
+      return;
+    }
+
+    timing.cache = "miss";
+    spendChars(budgets.ttsCharsPerClient, budgets.ttsCharsPerIp, budgets.ttsChars, "tts", claims, ip, input.length);
+    const route = format === "wav" ? "/tts" : "/v1/audio/speech";
+    const signal = clientAbort(res);
+    const response = await timed(timing, () =>
+      upstream.raw(`${config.upstream.tts}${route}`, {
+        body: upstreamBody,
+        // The design voice (VoxCPM2) loads on demand and can take ~35 s on a cold start.
+        timeoutMs: design ? 90_000 : 30_000,
+        signal,
+        accept: format === "wav" ? "audio/wav" : "audio/mpeg",
+      }),
+    );
+    res.writeHead(200, audioHeaders(response.headers.get("content-length")));
+    // Each chunk goes to the client as it arrives (no buffering); a copy is kept only while the audio is small enough.
+    let kept: Uint8Array[] | null = [];
+    let size = 0;
+    for await (const chunk of response.body ?? []) {
+      res.write(chunk);
+      size += chunk.byteLength;
+      if (kept && size <= MAX_CACHED_AUDIO_BYTES) kept.push(chunk);
+      else kept = null;
+    }
     res.end();
+    // Reached only when the provider stream completed (an abort or a broken stream throws above).
+    if (kept && size > 0) caches.speech.set(key, { body: Buffer.concat(kept, size), contentType, voice }, size + key.length * 2 + 256);
   }
 
-  return async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  return async function handle(req: IncomingMessage, res: ServerResponse, timing: RequestTiming): Promise<void> {
     let url: URL;
     try {
       url = new URL(req.url ?? "/", "http://gateway.local");
@@ -297,14 +411,16 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, log
     limit(limiters.requestsPerIp, ip);
     limit(limiters.requestsPerClient, claims.sub);
     switch (route) {
-      case "GET /v1/languages":
-        return sendJson(res, 200, { data: await catalog.languages() });
+      case "GET /v1/languages": {
+        const data = await timed(timing, () => catalog.languages()); // 0 ms while the catalog is warm
+        return sendJson(res, 200, { data }, serverTiming(timing));
+      }
       case "POST /v1/translate":
-        return translate(req, res, ip);
+        return translate(req, res, claims, ip, timing);
       case "GET /v1/tts/voices":
         return voices(url, res);
       case "POST /v1/tts":
-        return tts(req, res, claims, ip);
+        return tts(req, res, claims, ip, timing);
       default:
         throw new HttpError(404, "not_found", "No such route.");
     }

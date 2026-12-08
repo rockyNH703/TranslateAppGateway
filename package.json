@@ -13,6 +13,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:live": "node scripts/live-test.ts",
+    "loadtest": "node scripts/loadtest.ts",
     "deploy:translate": "bash deploy/vm/push.sh prod",
     "deploy:translate:staging": "bash deploy/vm/push.sh staging",
     "preflight:translate": "bash deploy/vm/remote.sh preflight prod",

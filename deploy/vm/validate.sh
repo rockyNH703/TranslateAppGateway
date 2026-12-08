@@ -61,5 +61,8 @@ grep -q '\$request_uri\|\$args\|\$http_sec_websocket_protocol' edge.conf.templat
 
 awk "/default_server/,/}/" edge.conf.template | grep -q "access_log off" && grep -q "^  access_log /dev/stdout translateapp;" edge.conf.template && pass "edge: access log set per server (image log with query strings replaced)" || fail "edge access_log placement"
 grep -qF 'if ($http_cf_connecting_ip != "") { return 404; }' edge.conf.template && pass 'edge: /readyz local only' || fail 'edge /readyz exposed'
+grep -q '/index.html "no-cache"' edge.conf.template && grep -q 'add_header Cache-Control $index_cache_control always;' edge.conf.template && pass "edge: index.html revalidated (no-cache)" || fail "edge: index.html cacheable"
+grep -q '^  proxy_hide_header X-Content-Type-Options;' edge.conf.template && grep -q '^  proxy_hide_header Referrer-Policy;' edge.conf.template && pass "edge: gateway security headers not duplicated" || fail "edge: duplicate security headers"
+grep -q 'proxy_hide_header\|add_header' <(sed -n '/^  location/,/^  }/p' edge.conf.template) && fail "edge: a location-level add_header/proxy_hide_header drops the server-level ones" || pass "edge: headers set only at server level"
 echo "validate: $fails failure(s)"
 exit $((fails > 0))

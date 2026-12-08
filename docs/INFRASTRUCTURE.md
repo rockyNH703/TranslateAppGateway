@@ -75,8 +75,16 @@ Gateway (8787) and Postgres (5432) listen only inside Docker networks.
 ## 7. API gateway
 Contract v1 (`contract/api.ts`): `POST /v1/session`, `GET /v1/languages`, `POST /v1/translate` (JSON or SSE),
 `GET /v1/tts/voices`, `POST /v1/tts`, `WS /v1/asr/realtime`; `GET /healthz` (liveness), `GET /readyz` (DB). Anonymous
-15-minute HS256 session tokens; per-IP (/64 for IPv6) and per-client limits; hourly global and per-IP spend budgets
-persisted in Postgres; origin allowlist for browsers and the speech WebSocket.
+15-minute HS256 session tokens; per-IP (/64 for IPv6) and per-client limits; hourly global, per-IP and per-client spend
+budgets persisted in Postgres (rows `translate`, `tts`, `translate_ip`, `tts_ip`, `translate_client`, `tts_client`);
+origin allowlist for browsers and the speech WebSocket.
+Latency (2026-12-08): a client's identical translate/TTS requests are served from a bounded in-memory LRU (24 h; translations
+5000 entries / 8 MB, audio 32 MB, clips < 1 MB only; per process, lost on restart, never on disk or in logs). Hits pass
+auth and per-minute limits but call no provider and spend no budget; concurrent identical translations share one
+provider call (single-flight) per client. The language catalog is loaded at startup and refreshed every 5 min (TTL 10 min).
+`Server-Timing: gw;dur=…, provider;dur=…` on translate (JSON + SSE), TTS and languages. The cache key includes the client id:
+a cache shared across users would let anyone confirm, by response time, that someone else translated an exact text.
+Gateway heap capped with `NODE_OPTIONS=--max-old-space-size=160` (container limit 256 MB).
 
 ## 8. Database
 Dedicated Postgres in `translateapp-postgres`, database/role `translateapp`, volume `translateapp_pgdata`, network
@@ -88,7 +96,8 @@ gateway keeps serving with in-memory budgets and `/readyz` returns 503 (deploys 
 Gateway (set by compose): `HOST`, `PORT`, `TRUST_PROXY_HOPS=1`, `ALLOWED_ORIGINS`, `OLLALINK_API_KEY_FILE`,
 `GATEWAY_TOKEN_SECRET_FILE`, `DATABASE_URL_FILE`. Optional tuning in `/etc/translateapp/gateway.env`: the limit and budget
 names in `.env.example` (`SESSIONS_PER_IP_PER_MINUTE`, `REQUESTS_PER_*`, `TTS_*`, `ASR_*`, `TRANSLATE_CHARS_PER_HOUR`,
-`TTS_CHARS_PER_HOUR`, `*_PER_IP_PER_HOUR`, `TOKEN_TTL_SECONDS`, upstream URLs). Postgres: `POSTGRES_DB`, `POSTGRES_USER`,
+`TTS_CHARS_PER_HOUR`, `*_PER_IP_PER_HOUR`, `TRANSLATE_CHARS_PER_CLIENT_PER_HOUR` (25000), `TTS_CHARS_PER_CLIENT_PER_HOUR`
+(8000), `TOKEN_TTL_SECONDS`, upstream URLs). Postgres: `POSTGRES_DB`, `POSTGRES_USER`,
 `POSTGRES_PASSWORD_FILE`. Tunnel: `TUNNEL_TOKEN`. Alerts: `ALERT_WEBHOOK_URL`. Clients: web `VITE_API_MODE=live`,
 `VITE_API_BASE_URL`; mobile `EXPO_PUBLIC_API_BASE_URL` (EAS env); desktop CSP origins in `tauri.conf.json`.
 
@@ -138,13 +147,20 @@ SHA-256 verified.
 ## 15. Monitoring and logging
 `translateapp-healthcheck.timer` every minute: edge `/healthz` + `/readyz`, container health, disk floor → journal
 (`journalctl -t translateapp`) and `ALERT_WEBHOOK_URL`. Container logs: `docker logs translateapp-<svc>` (JSON; the edge log
-has no query strings or WebSocket token). Gateway logs keyed IP fingerprints, "budget exhausted", provider 401/403.
+has no query strings or WebSocket token). Gateway logs keyed IP fingerprints, "budget exhausted", provider 401/403. Each gateway `request` line has `ms` (gateway
+total) and, for provider routes, `upstream_ms` (provider: whole answer for JSON, time to first byte for SSE/audio) and
+`cache` (`hit`/`shared`/`miss`): gateway processing = `ms - upstream_ms`; cache hit rate = hits / (hits + misses). The
+edge log's `upstream_ms` is the gateway's total as nginx saw it. `asr session end` carries `ready_ms` (WebSocket open to
+`ready`). Browsers see the same split in `Server-Timing` (`gw`, `provider`).
 
 ## 16. Security controls
 Key only on the gateway (file secret); anonymous short-lived tokens; rate limits and spend budgets; origin allowlist;
 request size limits (edge 64 KB, gateway schema validation); WS auth-first with frame/size/time limits; edge drops
 unknown Host headers, rebuilds X-Forwarded-For from CF-Connecting-IP and refuses `/v1` without it; CSP, HSTS, nosniff,
-no-referrer, Permissions-Policy; hardened containers (see 4); CI: tests, npm audit, gitleaks, Trivy; kit validation
+no-referrer, Permissions-Policy (each sent once: the edge hides the gateway's own `X-Content-Type-Options` and
+`Referrer-Policy` with `proxy_hide_header`; all `add_header` lines stay at server level, because a location-level
+`add_header` would silently drop them); `index.html` (`/` and the SPA fallback) is sent with `Cache-Control: no-cache`
+so a deploy never leaves browsers on a stale index, `/assets/` keep `expires 1y`; hardened containers (see 4); CI: tests, npm audit, gitleaks, Trivy; kit validation
 `deploy/vm/validate.sh`. Findings ledger: `.claude-coordination/SECURITY_FINDINGS.md`.
 
 ## 17. Troubleshooting
@@ -163,6 +179,17 @@ no-referrer, Permissions-Policy; hardened containers (see 4); CI: tests, npm aud
 ## 19. Resources and capacity (measured 2026-12-07 09:26 UTC; disk re-read 6.83e9 B free at ~11:50 UTC)
 RAM 1.9 GB available of 3.9 GB, swap 205 MB used; disk 6.4 GB free (87% used); load 0.14. TranslateApp expected ~250 MB
 RAM (hard caps ~600 MB) and < 1 GB disk. Deploys refuse below 5.5e9 bytes free (NetSec needs 5e9).
+**Gateway load test (2026-12-08, `npm run loadtest`, workstation: Windows, Node 24, mock provider with translate 400 ms /
+TTS 30 KB in 600 ms / ASR ready at once; not the VM).** Translate misses: 1/10/50/100/200 virtual users gave 2.3/23/113/
+221/407 req/s with 0 errors and 0 429s; the gateway's own time (`gw - provider`) stayed at p50 0.6-1.7 ms, p99 <= 6.4 ms;
+client latency minus provider time p50 9-23 ms, p99 25-216 ms (loopback plus queueing, growing with load); one gateway
+core was ~98% busy at ~400 req/s (~2.4 ms CPU per session+translate, request log included). Cache hits: ~1,100 req/s at
+100 users, one core saturated. TTS (50 users): 77 req/s, 0 errors. ASR: 20 and 40 real-time sockets, every frame reached
+the provider, 0 errors, frame-to-partial p95 19-27 ms, `ready` p50 55 ms (1 socket, cold) to 106 ms (40 connecting at
+once). Memory: live heap peaked at 147 MB (76 MB with `--max-old-space-size=160`, same throughput), but Windows RSS
+reached 256-315 MB, above the 256 MB container cap; RSS under Linux/cgroup limits is unmeasured, so verify on staging
+(or set `NODE_OPTIONS=--max-old-space-size=160`) before expecting 200 concurrent users on one gateway. The real limits
+in production are the provider (~430 ms per translate) and the 1-CPU / 256 MB gateway container.
 
 ## 20. Known limitations and open decisions
 Single gateway instance (limits in memory per process); no off-VM backups yet (B-17); alert destination (B-16); host

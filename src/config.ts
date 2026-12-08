@@ -17,6 +17,8 @@ export interface Limits {
   ttsCharsPerHour: number;
   translateCharsPerIpPerHour: number;
   ttsCharsPerIpPerHour: number;
+  translateCharsPerClientPerHour: number;
+  ttsCharsPerClientPerHour: number;
 }
 
 export interface Config {
@@ -118,6 +120,10 @@ export function loadConfig(env: Env = process.env): Config {
       // So one address cannot spend the whole global budget and lock everyone else out.
       translateCharsPerIpPerHour: int(env, "TRANSLATE_CHARS_PER_IP_PER_HOUR", 100_000, 1, 1_000_000_000),
       ttsCharsPerIpPerHour: int(env, "TTS_CHARS_PER_IP_PER_HOUR", 30_000, 1, 1_000_000_000),
+      // So one user behind a shared address (NAT, office) cannot spend that address's whole share; rotating client ids is
+      // still capped by the per-address and global budgets.
+      translateCharsPerClientPerHour: int(env, "TRANSLATE_CHARS_PER_CLIENT_PER_HOUR", 25_000, 1, 1_000_000_000),
+      ttsCharsPerClientPerHour: int(env, "TTS_CHARS_PER_CLIENT_PER_HOUR", 8_000, 1, 1_000_000_000),
     },
   };
 }

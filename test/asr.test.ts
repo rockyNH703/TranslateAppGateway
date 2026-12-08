@@ -8,6 +8,7 @@ import { loadConfig } from "../src/config.ts";
 const KEY = "test-partner-key";
 const SECRET = "t".repeat(40);
 const seenKeys: Array<string | undefined> = [];
+const providerMessages: string[] = []; // message types the provider received, in order
 const logs: Array<{ level: string; message: string; fields: Record<string, unknown> }> = [];
 
 // A stand-in for OllaLink's realtime endpoint, speaking the protocol verified against the real service.
@@ -18,6 +19,7 @@ provider.on("connection", (socket, req) => {
   socket.send(JSON.stringify({ type: "session.created", session: { input_audio_format: "pcm16", sample_rate: 16000 } }));
   socket.on("message", (data) => {
     const m = JSON.parse(String(data)) as { type: string; session?: { language?: string } };
+    providerMessages.push(m.type);
     if (m.type === "session.update") socket.send(JSON.stringify({ type: "session.updated", session: m.session }));
     if (m.type === "input_audio_buffer.append") {
       frames += 1;
@@ -184,5 +186,40 @@ describe("realtime ASR relay", () => {
       if (!entry) await new Promise((r) => setTimeout(r, 20));
     }
     expect(entry?.fields.dropped).toBeGreaterThan(0);
+    expect(entry?.fields.ready_ms).toEqual(expect.any(Number));
+  });
+
+  it("connects to the provider while the language is still being looked up, and applies it before any audio", async () => {
+    let release: () => void = () => {};
+    const lookup = new Promise<void>((resolve) => (release = resolve));
+    const slowFetch: typeof fetch = async (input, init) => {
+      await lookup; // a cold catalog
+      return fakeFetch(input, init);
+    };
+    const port = (provider.address() as AddressInfo).port;
+    const slow = createApp(
+      loadConfig({ OLLALINK_API_KEY: KEY, GATEWAY_TOKEN_SECRET: SECRET, OLLALINK_AI_URL: "http://ai.test", OLLALINK_TTS_URL: "http://tts.test", OLLALINK_ASR_HTTP_URL: "http://asr.test", OLLALINK_ASR_WS_URL: `ws://127.0.0.1:${port}`, ALLOW_INSECURE_UPSTREAM: "true" }),
+      { fetchImpl: slowFetch, log: () => {} },
+    );
+    await new Promise<void>((resolve) => slow.server.listen(0, "127.0.0.1", resolve));
+    try {
+      const connections = seenKeys.length;
+      const c = connect(`ws://127.0.0.1:${(slow.server.address() as AddressInfo).port}/v1/asr/realtime?language=en`, ["verba.v1", `bearer.${newToken()}`]);
+      await c.opened;
+      c.ws.send(new Uint8Array(3200)); // audio before ready is queued, not lost
+      const end = Date.now() + 2000;
+      while (seenKeys.length === connections && Date.now() < end) await new Promise((r) => setTimeout(r, 10));
+      expect(seenKeys.length).toBe(connections + 1); // the provider handshake did not wait for the lookup
+      expect(c.messages.find((m) => m.type === "ready")).toBeUndefined();
+      const seen = providerMessages.length;
+      release();
+      expect(await c.waitFor("ready")).toMatchObject({ language: "en-US" });
+      await new Promise((r) => setTimeout(r, 50));
+      expect(providerMessages.slice(seen)).toEqual(["session.update", "input_audio_buffer.append"]);
+      c.ws.close(1000);
+      await c.closed;
+    } finally {
+      await slow.close();
+    }
   });
 });

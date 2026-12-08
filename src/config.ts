@@ -7,6 +7,9 @@ export interface Limits {
   ttsPerClientPerMinute: number;
   asrConnectsPerClientPerMinute: number;
   maxAsrSessions: number;
+  /** Pre-opened provider sockets (0 = off); they count toward maxAsrSessions. */
+  asrWarmPool: number;
+  asrWarmPoolMaxIdleSeconds: number;
   asrIdleSeconds: number;
   asrMaxSeconds: number;
   asrAuthTimeoutMs: number;
@@ -107,6 +110,9 @@ export function loadConfig(env: Env = process.env): Config {
       ttsPerClientPerMinute: int(env, "TTS_PER_CLIENT_PER_MINUTE", 20, 1, 10_000),
       asrConnectsPerClientPerMinute: int(env, "ASR_CONNECTS_PER_CLIENT_PER_MINUTE", 6, 1, 1_000),
       maxAsrSessions: int(env, "MAX_ASR_SESSIONS", 40, 1, 48),
+      asrWarmPool: int(env, "ASR_WARM_POOL", 1, 0, 4),
+      // Below the provider's own idle timeout, so a pooled socket is replaced before the provider drops it.
+      asrWarmPoolMaxIdleSeconds: int(env, "ASR_WARM_POOL_MAX_IDLE_SECONDS", 45, 1, 600),
       asrIdleSeconds: int(env, "ASR_IDLE_SECONDS", 20, 5, 600),
       asrMaxSeconds: int(env, "ASR_MAX_SECONDS", 600, 10, 7_200),
       asrAuthTimeoutMs: int(env, "ASR_AUTH_TIMEOUT_MS", 5000, 100, 60_000),

@@ -84,6 +84,16 @@ auth and per-minute limits but call no provider and spend no budget; concurrent 
 provider call (single-flight) per client. The language catalog is loaded at startup and refreshed every 5 min (TTL 10 min).
 `Server-Timing: gw;dur=…, provider;dur=…` on translate (JSON + SSE), TTS and languages. The cache key includes the client id:
 a cache shared across users would let anyone confirm, by response time, that someone else translated an exact text.
+Speech warm pool (2026-12-08): the provider is ~155 ms RTT from Frankfurt and a fresh speech socket costs TCP + TLS +
+upgrade + `session.created` (production `ready_ms` 640–800 ms). The gateway keeps `ASR_WARM_POOL` (default 1, 0 = off,
+max 4) provider sockets open past `session.created`; a new session takes one, so only the language `session.update`
+round trip remains (none without a language). Each socket serves one session and is closed with it, never reused. A pooled
+socket is replaced when taken, when it closes or errors, and after `ASR_WARM_POOL_MAX_IDLE_SECONDS` (default 45) unused;
+failed refills back off 1 s, 2 s, 4 s … 60 s, with one `asr warm pool refill failed` warning per step. If no pooled socket is
+ready the session opens a fresh one as before. Trade-off: each pooled socket holds one of the provider's 48 shared places
+while idle (no audio, so no billing): active + pooled never exceeds `MAX_ASR_SESSIONS`, and at the cap a waiting user
+replaces a pooled socket. The pool starts filling with the first speech session after a start (so that one is cold),
+then stays warm; graceful shutdown closes it.
 Gateway heap capped with `NODE_OPTIONS=--max-old-space-size=128` (container limit 256 MB; the 32 MB audio cache and buffers live outside the heap).
 
 ## 8. Database
@@ -151,7 +161,10 @@ has no query strings or WebSocket token). Gateway logs keyed IP fingerprints, "b
 total) and, for provider routes, `upstream_ms` (provider: whole answer for JSON, time to first byte for SSE/audio) and
 `cache` (`hit`/`shared`/`miss`): gateway processing = `ms - upstream_ms`; cache hit rate = hits / (hits + misses). The
 edge log's `upstream_ms` is the gateway's total as nginx saw it. `asr session end` carries `ready_ms` (WebSocket open to
-`ready`). Browsers see the same split in `Server-Timing` (`gw`, `provider`).
+`ready`) and `warm` (true = the provider socket came from the warm pool, §7); compare `ready_ms` for `warm` true vs
+false. Repeated `asr warm pool refill failed` warnings (`reason`, `code`, `age_ms`, `retry_ms`) mean the provider is
+refusing or dropping pooled sockets; `closed_while_pooled` with a steady `age_ms` below 45 000 means its idle timeout is
+shorter, so lower `ASR_WARM_POOL_MAX_IDLE_SECONDS` below it. Browsers see the same split in `Server-Timing` (`gw`, `provider`).
 
 ## 16. Security controls
 Key only on the gateway (file secret); anonymous short-lived tokens; rate limits and spend budgets; origin allowlist;

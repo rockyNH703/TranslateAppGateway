@@ -52,6 +52,7 @@ if (config.databaseUrl && !store) {
   })();
 }
 app.server.listen(config.port, config.host, () => {
+  app.warmSpeech();
   jsonLogger("info", "gateway listening", { host: config.host, port: config.port, persistence: store ? "postgres" : "memory", origins: [...config.allowedOrigins] });
 });
 

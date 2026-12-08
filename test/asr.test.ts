@@ -219,7 +219,7 @@ describe("realtime ASR relay", () => {
     };
     const port = (provider.address() as AddressInfo).port;
     const slow = createApp(
-      loadConfig({ OLLALINK_API_KEY: KEY, GATEWAY_TOKEN_SECRET: SECRET, OLLALINK_AI_URL: "http://ai.test", OLLALINK_TTS_URL: "http://tts.test", OLLALINK_ASR_HTTP_URL: "http://asr.test", OLLALINK_ASR_WS_URL: `ws://127.0.0.1:${port}`, ALLOW_INSECURE_UPSTREAM: "true" }),
+      loadConfig({ OLLALINK_API_KEY: KEY, GATEWAY_TOKEN_SECRET: SECRET, OLLALINK_AI_URL: "http://ai.test", OLLALINK_TTS_URL: "http://tts.test", OLLALINK_ASR_HTTP_URL: "http://asr.test", OLLALINK_ASR_WS_URL: `ws://127.0.0.1:${port}`, ALLOW_INSECURE_UPSTREAM: "true", ASR_WARM_POOL: "0" }),
       { fetchImpl: slowFetch, log: () => {} },
     );
     await new Promise<void>((resolve) => slow.server.listen(0, "127.0.0.1", resolve));

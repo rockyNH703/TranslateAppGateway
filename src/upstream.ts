@@ -1,3 +1,4 @@
+import { Agent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from "undici";
 import { HttpError } from "./errors.ts";
 
 export interface UpstreamRequest {
@@ -54,7 +55,16 @@ async function mapFailure(response: Response, log: Logger, url: string): Promise
   return new HttpError(502, "upstream_unavailable", "The AI service is unavailable. Try again shortly.");
 }
 
-export function createUpstream(key: string, log: Logger, fetchImpl: typeof fetch = globalThis.fetch): Upstream {
+/**
+ * Provider calls over connections kept open between requests. The provider is ~155 ms away and keeps idle connections
+ * for at least 65 s (measured 2026-12-08), but Node's built-in fetch drops them after 4 s, so a user who pauses longer
+ * than that paid a fresh TCP + TLS handshake (+~330 ms) on the next call. 60 s stays inside the provider's window.
+ */
+const providerAgent = new Agent({ keepAliveTimeout: 60_000, keepAliveMaxTimeout: 60_000, connect: { timeout: 10_000 } });
+const keepAliveFetch = ((url: string, init?: RequestInit) =>
+  undiciFetch(url, { ...(init as UndiciRequestInit), dispatcher: providerAgent })) as unknown as typeof fetch;
+
+export function createUpstream(key: string, log: Logger, fetchImpl: typeof fetch = keepAliveFetch): Upstream {
   async function raw(url: string, request: UpstreamRequest = {}): Promise<Response> {
     const timeout = AbortSignal.timeout(request.timeoutMs ?? 30_000);
     const signal = request.signal ? AbortSignal.any([timeout, request.signal]) : timeout;

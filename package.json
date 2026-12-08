@@ -27,6 +27,7 @@
   },
   "dependencies": {
     "pg": "8.23.1",
+    "undici": "7.30.5",
     "ws": "8.23.1"
   },
   "devDependencies": {

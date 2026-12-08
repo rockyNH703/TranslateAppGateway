@@ -2,6 +2,7 @@ import type { IncomingMessage } from "node:http";
 import type { Duplex } from "node:stream";
 import { type RawData, type WebSocket as ClientSocket, WebSocketServer } from "ws";
 import { ASR_CLOSE, ASR_LIMITS, type AsrServerMessage } from "../contract/api.ts";
+import { createAsrPool } from "./asrPool.ts";
 import { type TokenClaims, verifyToken } from "./auth.ts";
 import type { Catalog } from "./catalog.ts";
 import { isIP } from "node:net";
@@ -50,6 +51,18 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
   const perIp = new Map<string, number>(); // open sockets, authenticated or not
   let active = 0;
   const tag = (ip: string) => fingerprint(config.tokenSecret, ip);
+  // Fills after the first session (not at startup), so an app that never serves speech opens no provider socket.
+  const pool =
+    config.limits.asrWarmPool > 0
+      ? createAsrPool({
+          size: config.limits.asrWarmPool,
+          maxIdleMs: config.limits.asrWarmPoolMaxIdleSeconds * 1000,
+          maxSessions: config.limits.maxAsrSessions,
+          activeSessions: () => active,
+          open: () => openUpstream(config.upstream.asrWs, config.ollalinkKey),
+          log,
+        })
+      : null;
 
   async function resolveLocale(language: string | null): Promise<string | null> {
     if (!language) return null;
@@ -85,6 +98,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
     let audioAllowance = AUDIO_BURST_BYTES;
     let audioCheckedAt = Date.now();
     let providerOpenedAt = 0;
+    let warm = false; // the provider socket came from the pool, already past session.created
     const startedAt = Date.now();
     const pending: string[] = [];
     let counted = false;
@@ -188,8 +202,10 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
     const openProvider = () => {
       // The client may have left during authentication; opening now would leak a provider slot.
       if (client.readyState !== client.OPEN) return;
+      const pooled = pool?.take() ?? null;
+      warm = pooled !== null;
       try {
-        upstream = openUpstream(config.upstream.asrWs, config.ollalinkKey);
+        upstream = pooled ?? openUpstream(config.upstream.asrWs, config.ollalinkKey);
       } catch (error) {
         log("error", "asr provider connect failed", { error: (error as Error).message });
         return fail(ASR_CLOSE.upstream, { type: "error", code: "upstream_unavailable", message: "The speech service is unavailable." }, "upstream_failed");
@@ -207,8 +223,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
         }
         switch (message.type) {
           case "session.created":
-            upstreamReady = true;
-            if (!languagePending) startProviderSession(); // otherwise setLanguage starts it when the lookup ends
+            sessionCreated();
             break;
           case "session.updated":
             sendReady();
@@ -243,6 +258,12 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
         if (event.code === 1013) fail(ASR_CLOSE.busy, { type: "error", code: "busy", message: "Speech recognition is at capacity. Try again shortly." }, "busy");
         else fail(ASR_CLOSE.upstream, { type: "error", code: "upstream_unavailable", message: "The speech service disconnected." }, "upstream_closed");
       };
+      if (pooled) sessionCreated(); // the pool already received it
+    };
+
+    const sessionCreated = () => {
+      upstreamReady = true;
+      if (!languagePending) startProviderSession(); // otherwise setLanguage starts it when the lookup ends
     };
 
     const authorise = (token: TokenClaims) => {
@@ -265,6 +286,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
       languagePending = true;
       openProvider();
       void setLanguage(requestedLanguage);
+      pool?.refill(); // replaces a taken socket, or trims the pool so active + pooled stays within the cap
     };
 
     const onMessage = (data: RawData, isBinary: boolean) => {
@@ -340,7 +362,8 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
         const left = (perClient.get(claims.sub) ?? 1) - 1;
         if (left > 0) perClient.set(claims.sub, left);
         else perClient.delete(claims.sub);
-        log("info", "asr session end", { seconds: Math.round((Date.now() - startedAt) / 1000), ready_ms: readyMs, dropped, active });
+        log("info", "asr session end", { seconds: Math.round((Date.now() - startedAt) / 1000), ready_ms: readyMs, warm, dropped, active });
+        pool?.refill(); // a provider place was freed
       }
     });
 
@@ -348,6 +371,10 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
   }
 
   return {
+    /** Opens the warm provider sockets now (server start), so even the first session after a deploy is warm. */
+    warm(): void {
+      pool?.refill();
+    },
     /** Handles the HTTP upgrade for the ASR route. Returns false for other paths. */
     upgrade(req: IncomingMessage, socket: Duplex, head: Buffer): boolean {
       const url = new URL(req.url ?? "/", "http://gateway.local"); // throws on a malformed target; the caller answers 400
@@ -387,6 +414,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
       return true;
     },
     close(): void {
+      pool?.close();
       for (const client of wss.clients) client.close(ASR_CLOSE.normal, "shutdown");
       wss.close();
     },

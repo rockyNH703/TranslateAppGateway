@@ -31,6 +31,8 @@ export interface App {
   init: () => Promise<void>;
   /** Hands over a database that became reachable after startup. */
   attachStore: (store: Store) => Promise<void>;
+  /** Opens the warm speech-provider sockets (call once listening; tests leave it off). */
+  warmSpeech: () => void;
   close: () => Promise<void>;
 }
 
@@ -169,6 +171,7 @@ export function createApp(config: Config, options: AppOptions = {}): App {
       keepWarm.unref();
     },
     attachStore: (store) => persistence.attach(store),
+    warmSpeech: () => asr.warm(),
     // Graceful: stop accepting, let in-flight requests finish (bounded), end live speech sessions, flush budgets.
     close: async () => {
       clearInterval(sweep);

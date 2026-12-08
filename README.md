@@ -73,6 +73,9 @@ web) before `/v1/session` issues a token: an owner decision for production.
   audio up to 32 MB (only clips under 1 MB). A hit still needs a valid token and passes the per-minute rate limits, but
   calls no provider and spends no hourly budget. Concurrent identical translations share one provider call; one caller
   leaving does not cancel it for the others. Keys are SHA-256 hashes; text and audio are never written to disk or logs.
+- Speech sessions take a pre-opened provider socket from a small warm pool (`ASR_WARM_POOL`, default 1), skipping the
+  TCP + TLS + upgrade + `session.created` round trips; each socket serves one session only and counts toward
+  `MAX_ASR_SESSIONS`. See INFRASTRUCTURE.md §7.
 - The language catalog loads at startup and refreshes in the background every 5 minutes (TTL 10), so no request waits
   for the ~800 ms catalog round trip.
 - `Server-Timing: gw;dur=<ms>, provider;dur=<ms>` on translate (JSON and SSE), TTS and languages (exposed to allowed

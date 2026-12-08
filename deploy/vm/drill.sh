@@ -2,6 +2,8 @@
 # drill.sh staging <release-A> <release-B>   Owner-approved failure drills, STAGING ONLY (refuses prod).
 # Both releases must already be uploaded (push.sh staging, twice). Prints PASS/FAIL per drill; exits non-zero on any FAIL.
 # Precondition for (c): /etc/translateapp-staging/gateway.env sets TRANSLATE_CHARS_PER_HOUR=40 (about 3 real calls).
+# The drill reports each check with `[ cond ]; result $? "name"`: $? of a test is exactly what is meant.
+# shellcheck disable=SC2319
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 [ "${1:-}" = staging ] || die "drill.sh runs only against staging"

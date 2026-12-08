@@ -11,6 +11,12 @@ expect_die() { local d=$1; shift; if (set +e; "$@") >/dev/null 2>&1; then fail "
 for f in *.sh; do bash -n "$f" && pass "syntax $f" || fail "syntax $f"; done
 if command -v shellcheck >/dev/null; then shellcheck -S warning -x ./*.sh && pass shellcheck || fail shellcheck; else echo "skip shellcheck (not installed)"; fi
 
+# Every TranslateApp cloudflared unit must ignore the default /etc/cloudflared/config.yml (PadhAI's tunnel config).
+for u in systemd/translateapp-*.service; do
+  grep -q '^ExecStart=/usr/bin/cloudflared' "$u" || continue
+  grep -q -- '--config /dev/null' "$u" && pass "$u ignores the shared cloudflared config" || fail "$u can load /etc/cloudflared/config.yml"
+done
+
 # Guards (lib.sh functions in subshells).
 # shellcheck source=lib.sh
 . ./lib.sh

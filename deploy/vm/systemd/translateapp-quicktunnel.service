@@ -9,7 +9,7 @@ Wants=network-online.target
 Conflicts=translateapp-cloudflared.service
 
 [Service]
-ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel --metrics 127.0.0.1:20251 --url http://127.0.0.1:4800
+ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel --config /dev/null --metrics 127.0.0.1:20251 --url http://127.0.0.1:4800
 # "+" runs the sync as root (it manages TranslateApp containers); "-" keeps the tunnel up if the sync fails
 # (the health-check timer then alerts).
 ExecStartPost=-+/opt/translateapp/bin/tunnel-sync.sh prod

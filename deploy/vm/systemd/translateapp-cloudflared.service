@@ -10,7 +10,7 @@ Conflicts=translateapp-quicktunnel.service
 [Service]
 # cloudflared.env holds TUNNEL_TOKEN=... (0600 root); the token never appears on the command line.
 EnvironmentFile=/etc/translateapp/cloudflared.env
-ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel --metrics 127.0.0.1:20251 run
+ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel --config /dev/null --metrics 127.0.0.1:20251 run
 Restart=on-failure
 RestartSec=5
 DynamicUser=yes

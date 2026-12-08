@@ -84,7 +84,7 @@ auth and per-minute limits but call no provider and spend no budget; concurrent 
 provider call (single-flight) per client. The language catalog is loaded at startup and refreshed every 5 min (TTL 10 min).
 `Server-Timing: gw;dur=…, provider;dur=…` on translate (JSON + SSE), TTS and languages. The cache key includes the client id:
 a cache shared across users would let anyone confirm, by response time, that someone else translated an exact text.
-Gateway heap capped with `NODE_OPTIONS=--max-old-space-size=160` (container limit 256 MB).
+Gateway heap capped with `NODE_OPTIONS=--max-old-space-size=128` (container limit 256 MB; the 32 MB audio cache and buffers live outside the heap).
 
 ## 8. Database
 Dedicated Postgres in `translateapp-postgres`, database/role `translateapp`, volume `translateapp_pgdata`, network

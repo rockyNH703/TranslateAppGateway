@@ -100,6 +100,9 @@ function catalogCode(value: unknown, codes: ReadonlySet<string>): string | null 
   return codes.has(code) ? code : null;
 }
 
+/** Only a clean answer is worth keeping: an empty or number-unverified one may come out right on a retry. */
+const cacheable = (result: TranslateResponse): boolean => result.numbers_verified && result.translation.trim().length > 0;
+
 /** The contract's TranslateResponse, built only from known provider fields; codes must be catalog languages. */
 function translateResult(data: Record<string, unknown>, translation: string, { target, inputLength, codes }: ResultContext): TranslateResponse {
   return {
@@ -226,7 +229,7 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
     const data = (await upstream.json(`${config.upstream.ai}/v1/translate`, { body, signal })) as Record<string, unknown>;
     if (typeof data.translation !== "string") throw new HttpError(502, "upstream_unavailable", "The AI service sent an unexpected answer.");
     const result = Object.freeze(translateResult(data, data.translation, context));
-    caches.translations.set(key, result, resultBytes(key, result));
+    if (cacheable(result)) caches.translations.set(key, result, resultBytes(key, result));
     return result;
   }
 
@@ -293,7 +296,7 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
           // The final event carries the whole translation, rebuilt from contract fields, so it is safe to replay.
           const { done: _, ...final } = JSON.parse(event.slice(6)) as TranslateResponse & { done: true };
           const frozen = Object.freeze(final);
-          caches.translations.set(key, frozen, resultBytes(key, frozen));
+          if (cacheable(frozen)) caches.translations.set(key, frozen, resultBytes(key, frozen));
         }
       };
       // CRLF, CR and LF all end lines; a CR at the end of a chunk waits, its LF may be in the next one.
@@ -391,7 +394,11 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
     }
     res.end();
     // Reached only when the provider stream completed (an abort or a broken stream throws above).
-    if (kept && size > 0) caches.speech.set(key, { body: Buffer.concat(kept, size), contentType, voice }, size + key.length * 2 + 256);
+    // Keep only real, complete audio: an audio content type and, when the provider declared it, the full length.
+    const declared = Number(response.headers.get("content-length") ?? NaN);
+    const complete = Number.isNaN(declared) || declared === size;
+    const isAudio = (response.headers.get("content-type") ?? "audio/").startsWith("audio/");
+    if (kept && size > 0 && complete && isAudio) caches.speech.set(key, { body: Buffer.concat(kept, size), contentType, voice }, size + key.length * 2 + 256);
   }
 
   return async function handle(req: IncomingMessage, res: ServerResponse, timing: RequestTiming): Promise<void> {

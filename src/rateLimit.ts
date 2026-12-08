@@ -85,6 +85,8 @@ export class Budget {
 }
 
 /** A Budget per key, e.g. provider characters per IP per hour. shortcut: in-memory per process, like RateLimiter. */
+const MAX_DIRTY_KEYS = 50_000;
+
 export class KeyedBudget {
   readonly limit: number;
   readonly windowMs: number;
@@ -107,7 +109,8 @@ export class KeyedBudget {
 
   /** Reserves `amount` for `key`. Returns 0 when allowed, otherwise the seconds until that key's window resets. */
   spend(key: string, amount: number, now = Date.now()): number {
-    this.#dirty.add(key);
+    // Bounded: without a reachable store nothing drains it, and keys (client ids) are caller-chosen.
+    if (this.#dirty.size < MAX_DIRTY_KEYS) this.#dirty.add(key);
     return this.#get(key, now).spend(amount, now);
   }
 

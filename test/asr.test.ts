@@ -189,6 +189,27 @@ describe("realtime ASR relay", () => {
     expect(entry?.fields.ready_ms).toEqual(expect.any(Number));
   });
 
+  it("ends the session (not the process) when the speech provider refuses the connection", async () => {
+    const down = createApp(
+      loadConfig({ OLLALINK_API_KEY: KEY, GATEWAY_TOKEN_SECRET: SECRET, OLLALINK_AI_URL: "http://ai.test", OLLALINK_TTS_URL: "http://tts.test", OLLALINK_ASR_HTTP_URL: "http://asr.test", OLLALINK_ASR_WS_URL: "ws://127.0.0.1:1", ALLOW_INSECURE_UPSTREAM: "true" }),
+      { fetchImpl: fakeFetch, log: () => {} },
+    );
+    await new Promise<void>((resolve) => down.server.listen(0, "127.0.0.1", resolve));
+    const uncaught: unknown[] = [];
+    const onUncaught = (error: unknown) => uncaught.push(error);
+    process.on("uncaughtException", onUncaught);
+    try {
+      const c = connect(`ws://127.0.0.1:${(down.server.address() as AddressInfo).port}/v1/asr/realtime`, ["verba.v1", `bearer.${newToken()}`]);
+      await c.opened;
+      expect(await c.waitFor("error")).toMatchObject({ code: "upstream_unavailable" });
+      await c.closed;
+      expect(uncaught).toEqual([]);
+    } finally {
+      process.off("uncaughtException", onUncaught);
+      await down.close();
+    }
+  });
+
   it("connects to the provider while the language is still being looked up, and applies it before any audio", async () => {
     let release: () => void = () => {};
     const lookup = new Promise<void>((resolve) => (release = resolve));

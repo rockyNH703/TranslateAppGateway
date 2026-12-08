@@ -54,7 +54,7 @@ services:
       OLLALINK_API_KEY_FILE: /run/secrets/ollalink_api_key
       GATEWAY_TOKEN_SECRET_FILE: /run/secrets/gateway_token_secret
       DATABASE_URL_FILE: /run/secrets/database_url
-      NODE_OPTIONS: --max-old-space-size=160 # heap well under mem_limit 256m (load test: RSS > 256 MB uncapped)
+      NODE_OPTIONS: --max-old-space-size=128 # heap + 32 MB audio cache + buffers stay under mem_limit 256m
     env_file:
       - path: ${ETC_DIR:?}/gateway.env # optional tuning: rate limits and spend caps (names in INFRASTRUCTURE.md)
         required: false

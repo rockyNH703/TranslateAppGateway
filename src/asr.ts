@@ -149,7 +149,11 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
     };
 
     /** Once the provider session exists and the language is known: apply it (ready follows session.updated), then the queued audio. */
+    let providerStarted = false;
+    let languageSeq = 0;
     const startProviderSession = () => {
+      if (providerStarted) return;
+      providerStarted = true;
       if (wantedLocale) upstreamSend({ type: "session.update", session: { language: wantedLocale } });
       else sendReady();
       flushPending();
@@ -160,10 +164,11 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
      * ready, applies the result at once.
      */
     const setLanguage = async (language: string | null) => {
-      const initial = languagePending;
+      const seq = ++languageSeq;
       let changed = false;
       try {
         const locale = await resolveLocale(language);
+        if (seq !== languageSeq) return; // a newer language request superseded this lookup
         if (language && !locale) {
           send({ type: "error", code: "unsupported_language", message: "Speech recognition does not support this language; using auto-detect." });
         } else {
@@ -173,9 +178,10 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
       } catch {
         send({ type: "error", code: "upstream_unavailable", message: "Could not check the language; using auto-detect." });
       }
+      if (seq !== languageSeq) return;
       languagePending = false;
       if (!upstreamReady) return; // session.created applies it
-      if (initial) startProviderSession();
+      if (!providerStarted) startProviderSession();
       else if (changed) upstreamSend({ type: "session.update", session: { language: wantedLocale } });
     };
 
@@ -189,6 +195,9 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
         return fail(ASR_CLOSE.upstream, { type: "error", code: "upstream_unavailable", message: "The speech service is unavailable." }, "upstream_failed");
       }
       providerOpenedAt = Date.now();
+      // An unhandled `error` event (refused, TLS or upgrade failure) would crash the whole process; `onclose` follows
+      // it and ends this session cleanly.
+      upstream.onerror = (event) => log("warn", "asr provider socket error", { error: (event as { message?: string }).message });
       upstream.onmessage = (event) => {
         let message: Record<string, unknown>;
         try {

@@ -6,6 +6,7 @@ const FLUSH_MS = 5_000;
 const HOUR_MS = 3_600_000;
 const EVENT_RETENTION_MS = 30 * 24 * HOUR_MS;
 const MAX_PENDING_EVENTS = 10_000; // bounds memory while the database is unreachable
+const MAX_RETRY_ROWS = 50_000; // the same for budget rows (per-client keys are caller-chosen)
 const MAX_EVENT_KEYS_PER_HOUR = 2_000; // bounds rows: further distinct addresses in an hour count as "overflow" (I9-4)
 const READY_CACHE_MS = 2_000; // /readyz is public through the edge; never one database round trip per probe (I9-3)
 
@@ -70,7 +71,10 @@ export function createPersistence(
     if (!store) return;
     for (const [name, budget] of Object.entries(budgets.global)) retryBudgets.set(`${name}\n`, { name, key: "", ...budget.state() });
     for (const [name, keyed] of Object.entries(budgets.perIp)) {
-      for (const row of keyed.takeDirty()) retryBudgets.set(`${name}\n${row.key}`, { name, ...row });
+      for (const row of keyed.takeDirty()) {
+        if (retryBudgets.size >= MAX_RETRY_ROWS) break; // database down for long: later rows stay in memory only
+        retryBudgets.set(`${name}\n${row.key}`, { name, ...row });
+      }
     }
     const events = [...pendingEvents.values()];
     pendingEvents.clear();

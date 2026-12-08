@@ -184,3 +184,15 @@ Postgres on the workstation; the staging drill needs owner approval). Nothing is
 Consequence: the quick tunnel (D-021) serves the **web app only**. Windows, macOS, Android and iOS need a stable hostname
 (named tunnel on the owner's zone, e.g. `translate.namahos.com`, or any domain) before their production builds can be
 made; the Tauri CSP in CB1 (`src-tauri/tauri.conf.json`) currently lists `translate.namahos.com` and must match it.
+
+## 22. Production status (2026-12-08)
+**Web app LIVE** (owner-approved): release `r20261208T044651Z-ac92c9f-60a2bae-ac92c9f` on 10.1.50.94, compose project
+`translateapp` (edge, gateway, postgres; all healthy; ~5/34/34 MB of 48/256/192 MB caps), quick tunnel
+`translateapp-quicktunnel.service`. Current public address: `cat /opt/translateapp/PUBLIC_URL` on the VM (it changes when
+the tunnel restarts; tunnel-sync follows it). Verified through Cloudflare: 11/11 live API checks (translate, SSE, TTS,
+WSS live speech) and a real-browser live-speech run (first words 4.5 s); headers (CSP, HSTS, X-Frame-Options,
+Permissions-Policy) present; `/readyz` not public; first backup taken and pulled off the VM (sha256 ok); NetSec AI and
+PadhAI unchanged at every step (their units never restarted).
+Incident during the first start (fixed, b4a71a0): the tunnel unit lacked `--config /dev/null`, so cloudflared loaded
+PadhAI's `/etc/cloudflared/config.yml` (read only; catch-all 404). PadhAI was unaffected; validate.sh now enforces it.
+

@@ -13,6 +13,7 @@ import { createUpstream, type Logger } from "./upstream.ts";
 
 const DRAIN_MS = 8_000; // in-flight requests get this long after SIGTERM before connections are cut
 const CACHE_TTL_MS = 24 * 3_600_000;
+const CLIENT_CLOSED = 499; // logged when the client left before the answer (nginx convention); never sent
 
 export interface AppOptions {
   fetchImpl?: typeof fetch;
@@ -117,6 +118,12 @@ export function createApp(config: Config, options: AppOptions = {}): App {
       await handle(req, res, timing);
       status = res.statusCode;
     } catch (error) {
+      if (error instanceof Error && error.name === "AbortError" && (req.destroyed || res.destroyed || req.socket.destroyed)) {
+        // The client left (superseded request, closed tab): nothing to answer and nothing went wrong here.
+        status = CLIENT_CLOSED;
+        if (!res.destroyed) res.destroy();
+        return;
+      }
       if (!(error instanceof Error && error.name === "HttpError")) log("error", "unhandled request error", { error: (error as Error)?.message });
       status = sendError(res, error);
     } finally {

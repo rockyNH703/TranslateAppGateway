@@ -99,8 +99,15 @@ describe("gateway latency features", () => {
     if (url === "http://tts.test/v1/languages") return json({ data: [{ code: "es", name: "Spanish", default_voice: "noa", voices: ["noa"] }] });
     if (url === "http://tts.test/voices") return json({ voices: [] });
     if (url === "http://ai.test/v1/translate") {
-      if (gate) await gate;
+      if (gate) {
+        const waiting = gate;
+        await new Promise<void>((resolve, reject) => {
+          void waiting.then(resolve);
+          init.signal?.addEventListener("abort", () => reject(new DOMException("This operation was aborted", "AbortError")), { once: true });
+        });
+      }
       const body = JSON.parse(String(init.body)) as { text: string; stream?: boolean };
+      if (body.text === "cannot translate") return json({ error: { code: "translation_unavailable", message: "internal detail" } }, 503);
       if (body.stream) {
         return new Response(`data: {"delta": "S:"}\n\ndata: {"done": true, "translation": "S:${body.text}", "target": "es", "numbers_verified": true, "characters": 3}\n\n`, {
           headers: { "Content-Type": "text/event-stream" },
@@ -208,6 +215,31 @@ describe("gateway latency features", () => {
     for (const res of await Promise.all(waiting)) expect(await res.json()).toMatchObject({ translation: "T:single flight" });
     expect(upstreamCalls("/v1/translate")).toBe(before + 1);
     expect(logs.filter((l) => l.message === "request" && l.fields.cache === "shared").length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("reports the provider's translation_unavailable as a translation failure, not as busy", async () => {
+    const res = await post("/v1/translate", await session(), { text: "cannot translate", target: "es" });
+    expect(res.status).toBe(502);
+    const body = (await res.json()) as { error: { code: string; message: string } };
+    expect(body.error.code).toBe("upstream_unavailable");
+    expect(body.error.message).not.toContain("internal detail");
+    expect(res.headers.get("retry-after")).toBeNull();
+  });
+
+  it("logs a request its client abandoned as 499, not as an unhandled error", async () => {
+    let release: () => void = () => {};
+    gate = new Promise((resolve) => (release = resolve));
+    const before = upstreamCalls("/v1/translate");
+    const leaving = new AbortController();
+    const abandoned = post("/v1/translate", await session(), { text: "abandoned request", target: "es" }, {}, leaving.signal).catch(() => null);
+    while (upstreamCalls("/v1/translate") === before) await new Promise((r) => setTimeout(r, 5));
+    leaving.abort();
+    await abandoned;
+    await new Promise((r) => setTimeout(r, 50));
+    gate = null;
+    release();
+    expect(logs.some((l) => l.message === "unhandled request error")).toBe(false);
+    expect(logs.some((l) => l.message === "request" && l.fields.status === 499)).toBe(true);
   });
 
   it("never answers one client from another client's cached translation (no timing oracle)", async () => {

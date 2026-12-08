@@ -38,6 +38,12 @@ async function mapFailure(response: Response, log: Logger, url: string): Promise
     return new HttpError(400, "bad_request", "The request could not be processed.");
   }
   if (status === 413) return new HttpError(413, "payload_too_large", "The request is too large.");
+  if (status === 503 && code === "translation_unavailable") {
+    // Not capacity: seen reproducibly in production, e.g. English text sent with source "es". Saying "busy" would
+    // send users and clients into pointless retries.
+    log("warn", "provider could not translate", { url: new URL(url).host, status, code });
+    return new HttpError(502, "upstream_unavailable", "The AI service could not translate this text. Check the source language, or try again.");
+  }
   if (status === 429 || status === 503) {
     const retry = Number(response.headers.get("retry-after")) || 5;
     log("warn", "provider busy", { url: new URL(url).host, status, code: code?.slice(0, 40), retry_after: retry }); // capacity tracking

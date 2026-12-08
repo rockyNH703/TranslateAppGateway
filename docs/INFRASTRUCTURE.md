@@ -115,6 +115,13 @@ names in `.env.example` (`SESSIONS_PER_IP_PER_MINUTE`, `REQUESTS_PER_*`, `TTS_*`
 Only the gateway holds the partner key (file secret, 0400 uid 1000) and sends it as `X-NH-GPU-Key` over HTTPS/WSS
 (redirects refused, 30 s / 90 s timeouts). Clients never see it; the web build is rejected if it names the provider.
 Verified from the VM: outbound HTTPS to ai.ollalink.com works.
+Measured 2026-12-08: the VM is in Frankfurt (GTHost); every OllaLink host (ai, gpu-tts, gpu-asr → 124.123.88.250) is
+~155 ms RTT away (TCP 155 ms, TLS done 315 ms). Translation time grows with length (3 chars 247 ms, 35 chars 467 ms,
+75 chars 761 ms on a warm connection), so ~155 ms of every call is distance. The provider keeps idle HTTP connections
+≥ 65 s; provider calls use an undici Agent with a 60 s keep-alive (Node's fetch default of 4 s made any call after a
+pause pay a new handshake: ~340 → 670-820 ms). The speech socket handshake is 4 round trips (~640-800 ms `ready_ms`
+cold), hence the warm pool (§7). The largest remaining latency lever is hosting the gateway near the provider (owner
+decision: ~300 ms off each translation through the tunnel, most of the speech start-up).
 
 ## 11. Firewall and network
 Host firewall is off today (ufw inactive); everything except SSH binds loopback, and TranslateApp adds no public listener
@@ -165,6 +172,10 @@ edge log's `upstream_ms` is the gateway's total as nginx saw it. `asr session en
 false. Repeated `asr warm pool refill failed` warnings (`reason`, `code`, `age_ms`, `retry_ms`) mean the provider is
 refusing or dropping pooled sockets; `closed_while_pooled` with a steady `age_ms` below 45 000 means its idle timeout is
 shorter, so lower `ASR_WARM_POOL_MAX_IDLE_SECONDS` below it. Browsers see the same split in `Server-Timing` (`gw`, `provider`).
+`provider busy` / `provider could not translate` warnings count provider-side failures (2-5 % of translate calls on
+2026-12-08; clients retry once). External check: the web repo's `prod-smoke` GitHub workflow runs every 15 min against the
+`VERBA_URL` repository variable (headers, assets, health, private readiness, auth boundary, session, languages, one cached
+translation); a failed scheduled run emails the owner. Update `VERBA_URL` when the quick-tunnel address changes.
 
 ## 16. Security controls
 Key only on the gateway (file secret); anonymous short-lived tokens; rate limits and spend budgets; origin allowlist;

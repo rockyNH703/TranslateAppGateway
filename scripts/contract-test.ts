@@ -194,8 +194,13 @@ async function main() {
   const t2 = await tr({ text: phrase, source: "en", target: "es" }, { accept: "text/event-stream" });
   const events = t2.text.split("\n\n").filter((b) => b.startsWith("data: ")).map((b) => JSON.parse(b.slice(6)) as Record<string, any>);
   check(
-    "translate SSE: delta, then done with the same translation",
-    t2.status === 200 && (t2.headers.get("content-type") ?? "").startsWith("text/event-stream") && events.at(-1)?.done === true && events.at(-1)?.translation === t1.data?.translation,
+    "translate SSE: deltas, then done with the joined translation",
+    t2.status === 200 &&
+      (t2.headers.get("content-type") ?? "").startsWith("text/event-stream") &&
+      events.at(-1)?.done === true &&
+      typeof events.at(-1)?.translation === "string" &&
+      events.at(-1)?.translation.length > 0 &&
+      events.slice(0, -1).map((e) => e.delta ?? "").join("").trim() === String(events.at(-1)?.translation).trim(),
     `${t2.status} ${events.length} events`,
   );
   check("an identical repeat is a fresh provider call (no content cache)", t2.status === 200 && !isHit(t2), t2.headers.get("server-timing") ?? "none");

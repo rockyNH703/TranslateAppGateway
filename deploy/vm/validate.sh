@@ -57,12 +57,13 @@ grep -q 'oom_score_adj: 500' compose.yaml && grep -c '<<: \*hardening' compose.y
 grep -q 'internal: true' compose.yaml && pass "backend network internal" || fail "backend network not internal"
 grep -nE 'image: .*:latest|image: [^@]*$' compose.yaml | grep -v 'translateapp-gateway:' | grep -q . && fail "image not pinned by digest" || pass "third-party images pinned by digest"
 grep -q 'return 444' edge.conf.template && grep -q 'X-Forwarded-For $client_ip' edge.conf.template && pass "edge: unknown Host dropped, XFF rebuilt" || fail "edge host/xff"
-grep -q '\$request_uri\|\$args\|\$http_sec_websocket_protocol' edge.conf.template && fail "edge log may contain query/token" || pass "edge log has no query string or WS token"
+sed -n '/^log_format/,/;$/p' edge.conf.template | grep -q '\$request_uri\|\$request\b\|\$args\|\$http_sec_websocket_protocol' && fail "edge log may contain query/token" || pass "edge log has no query string or WS token"
 
 awk "/default_server/,/}/" edge.conf.template | grep -q "access_log off" && grep -q "^  access_log /dev/stdout translateapp;" edge.conf.template && pass "edge: access log set per server (image log with query strings replaced)" || fail "edge access_log placement"
 grep -qF 'if ($http_cf_connecting_ip != "") { return 404; }' edge.conf.template && pass 'edge: /readyz local only' || fail 'edge /readyz exposed'
 grep -q '/index.html "no-cache"' edge.conf.template && grep -q 'add_header Cache-Control $index_cache_control always;' edge.conf.template && pass "edge: index.html revalidated (no-cache)" || fail "edge: index.html cacheable"
 grep -q '^  proxy_hide_header X-Content-Type-Options;' edge.conf.template && grep -q '^  proxy_hide_header Referrer-Policy;' edge.conf.template && pass "edge: gateway security headers not duplicated" || fail "edge: duplicate security headers"
 grep -q 'proxy_hide_header\|add_header' <(sed -n '/^  location/,/^  }/p' edge.conf.template) && fail "edge: a location-level add_header/proxy_hide_header drops the server-level ones" || pass "edge: headers set only at server level"
+grep -q 'return 30[127] [^;]*\$uri' edge.conf.template && fail "edge: a redirect uses the decoded \$uri (CRLF injection)" || pass "edge: redirects keep the encoded \$request_uri"
 echo "validate: $fails failure(s)"
 exit $((fails > 0))

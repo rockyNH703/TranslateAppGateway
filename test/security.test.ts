@@ -356,3 +356,63 @@ describe("Budget", () => {
     expect(budget.spend(10, 60_000)).toBe(0);
   });
 });
+
+describe("audit 2026-12-09 regressions", () => {
+  it("throttles a flood of invalid tokens per address before checking them", async () => {
+    const flood = createApp(loadConfig({ ...BASE_ENV, REQUESTS_PER_IP_PER_MINUTE: "3" }), { fetchImpl: fakeFetch, log: () => {} });
+    await new Promise<void>((resolve) => flood.server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(flood.server.address() as AddressInfo).port}/v1/languages`;
+    try {
+      const statuses = [];
+      for (let i = 0; i < 5; i++) statuses.push((await fetch(url, { headers: { Authorization: "Bearer x.y.z" } })).status);
+      expect(statuses).toEqual([401, 401, 401, 429, 429]);
+    } finally {
+      await flood.close();
+    }
+  });
+
+  it("persists per-address and per-client budgets under keyed fingerprints, never the address or client id", async () => {
+    const saved: Array<{ name: string; key: string }> = [];
+    const store = {
+      loadBudgets: async () => [],
+      saveBudgets: async (rows: Array<{ name: string; key: string }>) => void saved.push(...rows),
+      addEvents: async () => undefined,
+      purge: async () => undefined,
+      ping: async () => undefined,
+      close: async () => undefined,
+    };
+    const persisted = createApp(loadConfig(BASE_ENV), { fetchImpl: fakeFetch, log: () => {}, store });
+    await new Promise<void>((resolve) => persisted.server.listen(0, "127.0.0.1", resolve));
+    const at = `http://127.0.0.1:${(persisted.server.address() as AddressInfo).port}`;
+    const clientId = crypto.randomUUID();
+    const token = ((await (await fetch(`${at}/v1/session`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ client_id: clientId, platform: "web" }) })).json()) as { token: string }).token;
+    const res = await fetch(`${at}/v1/translate`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ text: fresh(), target: "es" }) });
+    expect(res.status).toBe(200);
+    await persisted.close(); // flushes
+    const keyed = saved.filter((r) => r.name === "translate_ip" || r.name === "translate_client");
+    expect(keyed.map((r) => r.name).sort()).toEqual(["translate_client", "translate_ip"]);
+    for (const row of keyed) {
+      expect(row.key).toMatch(/^[0-9a-f]{12}$/);
+      expect(row.key).not.toContain("127.0.0.1");
+      expect(row.key).not.toContain(clientId);
+    }
+  });
+});
+
+describe("audit 2026-12-09: provider answers that are not audio", () => {
+  it("answers 502 instead of passing an HTML page to clients as audio/mpeg", async () => {
+    const htmlTts: typeof fetch = async (input, init) =>
+      String(input) === "http://tts.test/v1/audio/speech" ? new Response("<html>error</html>", { headers: { "Content-Type": "text/html" } }) : fakeFetch(input, init);
+    const odd = createApp(loadConfig(BASE_ENV), { fetchImpl: htmlTts, log: () => {} });
+    await new Promise<void>((resolve) => odd.server.listen(0, "127.0.0.1", resolve));
+    const at = `http://127.0.0.1:${(odd.server.address() as AddressInfo).port}`;
+    try {
+      const token = ((await (await fetch(`${at}/v1/session`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ client_id: crypto.randomUUID(), platform: "web" }) })).json()) as { token: string }).token;
+      const res = await fetch(`${at}/v1/tts`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ text: "hola", language: "es" }) });
+      expect(res.status).toBe(502);
+      expect(((await res.json()) as { error: { code: string } }).error.code).toBe("upstream_unavailable");
+    } finally {
+      await odd.close();
+    }
+  });
+});

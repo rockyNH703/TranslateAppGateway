@@ -243,4 +243,53 @@ describe("realtime ASR relay", () => {
       await slow.close();
     }
   });
+
+  it("rejects an `audio` message that is not base64 PCM16 (audit 2026-12-09)", async () => {
+    const c = connect(wsBase, ["verba.v1", `bearer.${newToken()}`]);
+    await c.opened;
+    await c.waitFor("ready");
+    c.ws.send(JSON.stringify({ type: "audio", audio: "not base64!" }));
+    expect(await c.waitFor("error")).toMatchObject({ code: "bad_request" });
+    expect(c.ws.readyState).toBe(WebSocket.OPEN);
+    c.ws.close(1000);
+    await c.closed;
+  });
+
+  it("closes a session that holds its provider place with token frames, but not one that streams audio (audit 2026-12-09)", async () => {
+    const idle = createApp(
+      loadConfig({
+        OLLALINK_API_KEY: KEY,
+        GATEWAY_TOKEN_SECRET: SECRET,
+        OLLALINK_AI_URL: "http://ai.test",
+        OLLALINK_TTS_URL: "http://tts.test",
+        OLLALINK_ASR_HTTP_URL: "http://asr.test",
+        OLLALINK_ASR_WS_URL: `ws://127.0.0.1:${(provider.address() as AddressInfo).port}`,
+        ALLOW_INSECURE_UPSTREAM: "true",
+        ASR_IDLE_SECONDS: "5",
+      }),
+      { fetchImpl: fakeFetch, log: () => {} },
+    );
+    await new Promise<void>((resolve) => idle.server.listen(0, "127.0.0.1", resolve));
+    const url = `ws://127.0.0.1:${(idle.server.address() as AddressInfo).port}/v1/asr/realtime`;
+    const squatter = connect(url, ["verba.v1", `bearer.${newToken()}`]);
+    const listener = connect(url, ["verba.v1", `bearer.${newToken()}`]);
+    try {
+      await Promise.all([squatter.opened, listener.opened]);
+      await Promise.all([squatter.waitFor("ready"), listener.waitFor("ready")]);
+      // Two bytes a second kept the old "any frame resets the idle timer" check happy forever.
+      const tick = setInterval(() => squatter.ws.readyState === WebSocket.OPEN && squatter.ws.send(new Uint8Array(2)), 1000);
+      // 100 ms of 16 kHz PCM16 every 100 ms: what real clients send, silence included.
+      const stream = setInterval(() => listener.ws.readyState === WebSocket.OPEN && listener.ws.send(new Uint8Array(3200)), 100);
+      const closed = await Promise.race([squatter.closed, new Promise<null>((r) => setTimeout(() => r(null), 9000))]);
+      clearInterval(tick);
+      expect(closed?.code).toBe(1000);
+      expect(squatter.messages).toContainEqual(expect.objectContaining({ type: "error", code: "idle_timeout" }));
+      expect(listener.ws.readyState).toBe(WebSocket.OPEN);
+      expect(listener.messages.some((m) => m.code === "idle_timeout")).toBe(false);
+      clearInterval(stream);
+    } finally {
+      listener.ws.close(1000);
+      await idle.close();
+    }
+  }, 15_000);
 });

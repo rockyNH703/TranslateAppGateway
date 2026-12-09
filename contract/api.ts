@@ -109,6 +109,8 @@ export interface ErrorResponse {
  * WS /v1/asr/realtime?language=<code or locale, optional>
  * Audio: PCM16 little-endian, mono, 16 kHz. Send binary frames (preferred; 20-1000 ms each, <= 32000 bytes) or
  * {type:"audio", audio:<base64>}. Auto-detect works for en, hi, es, fr; pin other languages with `language`.
+ * Stream the microphone continuously, silence included: a session with no audio for idleTimeoutSeconds, or with less
+ * than a quarter of real-time audio over that window, is closed with `idle_timeout`.
  */
 export type AsrClientMessage =
   | { type: "auth"; token: string }

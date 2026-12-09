@@ -31,6 +31,10 @@ const MAX_UPSTREAM_BUFFER = 512 * 1024; // drop audio rather than fall behind re
 const AUDIO_BYTES_PER_SECOND = 48_000;
 const AUDIO_BURST_BYTES = 160_000;
 const UPSTREAM_CONNECT_TIMEOUT_MS = 10_000;
+// Clients stream the microphone continuously (silence included), ~32,000 B/s. A session that sends less than a quarter
+// of that over an idle window is holding a provider place with token frames, not listening: it is closed as idle.
+const MIN_AUDIO_BYTES_PER_SECOND = 8_000;
+const BASE64 = /^[A-Za-z0-9+/]*={0,2}$/;
 
 const defaultOpenUpstream: OpenUpstream = (url, key) =>
   new WebSocket(url, { headers: { "X-NH-GPU-Key": key } } as unknown as string[]);
@@ -95,6 +99,8 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
     let utterance = 1;
     let dropped = 0;
     let lastAudioAt = Date.now();
+    let windowStartedAt = Date.now(); // the current idle window, for the minimum audio volume
+    let windowBytes = 0;
     let audioAllowance = AUDIO_BURST_BYTES;
     let audioCheckedAt = Date.now();
     let providerOpenedAt = 0;
@@ -109,7 +115,13 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
 
     const watchdog = setInterval(() => {
       const now = Date.now();
-      if (claims && now - lastAudioAt > config.limits.asrIdleSeconds * 1000) {
+      const idleMs = config.limits.asrIdleSeconds * 1000;
+      const starved = claims && now - windowStartedAt >= idleMs && windowBytes < (MIN_AUDIO_BYTES_PER_SECOND * (now - windowStartedAt)) / 1000;
+      if (claims && now - windowStartedAt >= idleMs) {
+        windowStartedAt = now;
+        windowBytes = 0;
+      }
+      if ((claims && now - lastAudioAt > idleMs) || starved) {
         fail(ASR_CLOSE.normal, { type: "error", code: "idle_timeout", message: "No audio for a while; the session was closed." }, "idle");
       } else if (claims && upstream && !readySent && now - providerOpenedAt > UPSTREAM_CONNECT_TIMEOUT_MS) {
         // Until `ready`: also covers a pooled socket that went dead silently (it looks open and past session.created).
@@ -147,6 +159,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
         return;
       }
       lastAudioAt = Date.now();
+      windowBytes += bytes;
       if (!upstreamReady || languagePending) {
         if (pending.length >= MAX_PENDING_FRAMES) pending.shift();
         pending.push(base64);
@@ -282,6 +295,8 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
       active += 1;
       perClient.set(token.sub, (perClient.get(token.sub) ?? 0) + 1);
       lastAudioAt = Date.now();
+      windowStartedAt = lastAudioAt;
+      windowBytes = 0;
       log("info", "asr session start", { platform: token.plt, active });
       // The provider handshake (TLS + WebSocket + session.created) and the language lookup run in parallel.
       languagePending = true;
@@ -327,7 +342,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
           }
           return;
         case "audio":
-          if (typeof message.audio === "string" && message.audio.length <= Math.ceil(ASR_LIMITS.maxFrameBytes / 3) * 4) forwardAudio(message.audio, Math.floor((message.audio.length * 3) / 4));
+          if (typeof message.audio === "string" && message.audio.length > 0 && message.audio.length % 4 === 0 && message.audio.length <= Math.ceil(ASR_LIMITS.maxFrameBytes / 3) * 4 && BASE64.test(message.audio)) forwardAudio(message.audio, Math.floor((message.audio.length * 3) / 4));
           else send({ type: "error", code: "bad_request", message: "`audio` must be base64 PCM16, at most 32000 bytes." });
           return;
         case "commit":

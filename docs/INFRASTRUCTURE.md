@@ -102,12 +102,17 @@ ready the session opens a fresh one as before. Trade-off: each pooled socket hol
 while idle (no audio, so no billing): active + pooled never exceeds `MAX_ASR_SESSIONS`, and at the cap a waiting user
 replaces a pooled socket. The pool starts filling with the first speech session after a start (so that one is cold),
 then stays warm; graceful shutdown closes it.
+Idle rule (audit 2026-12-09): a session closes with `idle_timeout` after `ASR_IDLE_SECONDS` (20) without audio, and also
+when an idle window carries less than 8,000 B/s (a quarter of 16 kHz PCM16). Clients stream the microphone continuously,
+silence included, so this only ends sockets that hold a provider place with token frames.
 Gateway heap capped with `NODE_OPTIONS=--max-old-space-size=128` (container limit 256 MB; the 32 MB audio cache and buffers live outside the heap).
 
 ## 8. Database
 Dedicated Postgres in `translateapp-postgres`, database/role `translateapp`, volume `translateapp_pgdata`, network
 `backend` (internal). Stores hourly spend budgets and aggregated security events (hour, kind, IP fingerprint): bounded
-size. `shared_buffers 32MB`, `max_connections 20`, `max_wal_size 64MB`. Only the gateway connects. If the DB is down the
+size. Per-address and per-client budget rows are keyed by the same keyed fingerprint (HMAC, 12 hex), never the raw address
+or client id (audit 2026-12-09; rows older than a day are purged). The role is still the database superuser: a
+least-privilege DML-only role is an open hardening item. `shared_buffers 32MB`, `max_connections 20`, `max_wal_size 64MB`. Only the gateway connects. If the DB is down the
 gateway keeps serving with in-memory budgets and `/readyz` returns 503 (deploys refuse to switch to an unready release).
 
 ## 9. Environment variables (names only)

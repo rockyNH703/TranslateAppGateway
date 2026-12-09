@@ -235,7 +235,8 @@ async function main(): Promise<void> {
   }
   const warmToken = await session();
   await Promise.all(Array.from({ length: 20 }, (_, i) => translate(warmToken, `Good morning ${run} ${i}`).then((r) => r.arrayBuffer())));
-  await scenario("translate (cache hit)", 100, 0, (token, vu, i) => translate(token, `Good morning ${run} ${(vu + i) % 20}`));
+  // The cache is per client: hits need the client that warmed it (each virtual user's own session would always miss).
+  await scenario("translate (cache hit)", 100, 0, (_token, vu, i) => translate(warmToken, `Good morning ${run} ${(vu + i) % 20}`));
   await scenario("tts (miss, 30 KB)", 50, TTS_DELAY_MS, (token, vu, i) =>
     fetch(`${base}/v1/tts`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ text: `Hola ${run} ${vu} ${i}`, language: "es" }) }),
   );

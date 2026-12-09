@@ -15,6 +15,8 @@ type Row = Record<string, unknown>;
 const rows = (data: unknown): Row[] =>
   data && typeof data === "object" && Array.isArray((data as { data?: unknown }).data) ? ((data as { data: Row[] }).data) : [];
 const str = (v: unknown): string | null => (typeof v === "string" && v ? v : null);
+/** Voice ids travel back in the X-Voice header: a provider value with CR/LF or non-ASCII would make writeHead throw. */
+const isVoiceId = (v: unknown): v is string => typeof v === "string" && /^[\w.-]{1,40}$/.test(v);
 
 export interface Catalog {
   languages(): Promise<LanguageInfo[]>;
@@ -55,8 +57,9 @@ export function createCatalog(config: Config, upstream: Upstream): Catalog {
     for (const row of rows(tts)) {
       const code = str(row.code);
       if (!code) continue;
-      const voices = Array.isArray(row.voices) ? row.voices.filter((v): v is string => typeof v === "string") : [];
-      entry(code, str(row.name) ?? code).tts = { default_voice: str(row.default_voice), voices };
+      const voices = Array.isArray(row.voices) ? row.voices.filter(isVoiceId) : [];
+      const fallback = str(row.default_voice);
+      entry(code, str(row.name) ?? code).tts = { default_voice: isVoiceId(fallback) ? fallback : null, voices };
     }
     return [...byCode.values()];
   }

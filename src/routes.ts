@@ -5,7 +5,8 @@ import { cacheKey, type LruCache, SingleFlight } from "./cache.ts";
 import { type Catalog, normalizeCode } from "./catalog.ts";
 import type { Config } from "./config.ts";
 import { badRequest, errorBody, HttpError } from "./errors.ts";
-import { clientIp, readJson, sendJson } from "./http.ts";
+import { once } from "node:events";
+import { clientIp, fingerprint, readJson, sendJson } from "./http.ts";
 import type { Budget, KeyedBudget, RateLimiter } from "./rateLimit.ts";
 import type { Logger, Upstream } from "./upstream.ts";
 
@@ -179,8 +180,9 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
 
   /** Only provider calls spend budgets: cache hits and shared in-flight calls are free (they still passed the rate limits). */
   function spendChars(perClient: KeyedBudget, perIp: KeyedBudget, global: Budget, name: string, claims: TokenClaims, ip: string, amount: number): void {
-    spendShare(perClient, claims.sub, amount);
-    spendShare(perIp, ip, amount);
+    // Keyed fingerprints, not raw addresses or client ids: these keys are persisted to Postgres (budget_windows).
+    spendShare(perClient, fingerprint(config.tokenSecret, `client:${claims.sub}`), amount);
+    spendShare(perIp, fingerprint(config.tokenSecret, ip), amount);
     spend(global, amount, name);
   }
 
@@ -382,12 +384,20 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
         accept: format === "wav" ? "audio/wav" : "audio/mpeg",
       }),
     );
+    // A provider error page or JSON with status 200 must not reach clients labelled as audio.
+    const providerType = response.headers.get("content-type");
+    if (providerType && !/^(audio\/|application\/octet-stream)/i.test(providerType)) {
+      log("warn", "provider sent non-audio speech", { content_type: providerType.slice(0, 40) });
+      await response.body?.cancel();
+      throw new HttpError(502, "upstream_unavailable", "The speech service sent an unexpected answer.");
+    }
     res.writeHead(200, audioHeaders(response.headers.get("content-length")));
     // Each chunk goes to the client as it arrives (no buffering); a copy is kept only while the audio is small enough.
     let kept: Uint8Array[] | null = [];
     let size = 0;
     for await (const chunk of response.body ?? []) {
-      res.write(chunk);
+      // Backpressure: a slow reader pauses the provider stream instead of making the gateway buffer the whole audio.
+      if (!res.write(chunk)) await once(res, "drain", { signal });
       size += chunk.byteLength;
       if (kept && size <= MAX_CACHED_AUDIO_BYTES) kept.push(chunk);
       else kept = null;
@@ -413,9 +423,10 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
     if (route === "POST /v1/session") return session(req, res);
     if (!url.pathname.startsWith("/v1/")) throw new HttpError(404, "not_found", "No such route.");
 
-    const claims = authenticate(req);
     const ip = clientIp(req, config.trustProxyHops);
+    // Before authentication: a flood of bad tokens is throttled per address like any other traffic.
     limit(limiters.requestsPerIp, ip);
+    const claims = authenticate(req);
     limit(limiters.requestsPerClient, claims.sub);
     switch (route) {
       case "GET /v1/languages": {

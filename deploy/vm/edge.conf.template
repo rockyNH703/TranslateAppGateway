@@ -84,7 +84,8 @@ server {
   }
 
   location / {
-    if ($legacy_page) { return 302 https://__PUBLIC_HOST__$uri; }
+    # $request_uri stays percent-encoded: a decoded $uri could carry %0d%0a into the Location header (CRLF injection).
+    if ($legacy_page) { return 302 https://__PUBLIC_HOST__$request_uri; }
     root /usr/share/nginx/html;
     try_files $uri /index.html; # single-page app
   }

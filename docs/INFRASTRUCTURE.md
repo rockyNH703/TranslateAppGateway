@@ -118,7 +118,7 @@ Verified from the VM: outbound HTTPS to ai.ollalink.com works.
 Measured 2026-12-08: the VM is in Frankfurt (GTHost); every OllaLink host (ai, gpu-tts, gpu-asr → 124.123.88.250) is
 ~155 ms RTT away (TCP 155 ms, TLS done 315 ms). Translation time grows with length (3 chars 247 ms, 35 chars 467 ms,
 75 chars 761 ms on a warm connection), so ~155 ms of every call is distance. The provider keeps idle HTTP connections
-≥ 65 s; provider calls use an undici Agent with a 60 s keep-alive (Node's fetch default of 4 s made any call after a
+≥ 65 s; provider calls use an undici Agent with a 30 s keep-alive (Node's fetch default of 4 s made any call after a
 pause pay a new handshake: ~340 → 670-820 ms). The speech socket handshake is 4 round trips (~640-800 ms `ready_ms`
 cold), hence the warm pool (§7). The largest remaining latency lever is hosting the gateway near the provider (owner
 decision: ~300 ms off each translation through the tunnel, most of the speech start-up).

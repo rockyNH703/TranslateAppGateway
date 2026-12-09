@@ -49,6 +49,7 @@ translateapp-postgres (dedicated; spend budgets + aggregated security events)
 |---|---|---|
 | `translateapp-edge` | nginx-unprivileged (digest-pinned) | 48 MB, 0.25 CPU, 64 pids |
 | `translateapp-gateway` | `translateapp-gateway:<release>`, built on the VM | 256 MB, 1 CPU, 128 pids |
+| `translateapp-auth` | `translateapp-auth:<release>` (Better Auth 1.7.30, `auth/`), built on the VM; networks frontend + backend | 160 MB, 0.5 CPU, 64 pids |
 | `translateapp-postgres` | `pgvector/pgvector@sha256:ccc6e8…` (already on the VM, `pull_policy: never`), user 999 | 192 MB, 0.5 CPU, 128 pids |
 | `translateapp-cloudflared.service` | own tunnel, DynamicUser | 96 MB, 25% CPU |
 | `translateapp-backup.timer` | 04:30 UTC | — |
@@ -127,6 +128,15 @@ harmless, unused, may be dropped by hand. Address and client fingerprints use a 
 budget window and changes log fingerprints (give the log key its own secret before rotating it). `shared_buffers 32MB`, `max_connections 20`, `max_wal_size 64MB`. Only the gateway connects. If the DB is down the
 gateway keeps serving with in-memory budgets and `/readyz` returns 503 (deploys refuse to switch to an unready release).
 
+Accounts (P2, 2026-12-09): schema `auth` (Better Auth tables `user`, `session`, `account`, `verification`, `jwks`;
+migration 002) used by the account service as `auth_rw` (DML on those five tables only, no DDL, connection limit 5,
+secrets `auth_db_password` root-only, `auth_database_url` uid 1000). The gateway reads only the view
+`gw.active_sessions (id, user_id, expires_at)` (no tokens, addresses or user data) to revoke tokens of ended sessions;
+`gw_rw` has no right on schema `auth`, `auth_rw` none on `gw`. Stored: name, email, password hash (scrypt), sessions
+(with address and user agent), verification tokens, signing keys (private keys AES-GCM encrypted with
+`better_auth_secret`). Never translation or speech content. Backups now hold account data (7-day retention; deleted
+accounts disappear from backups after 7 days).
+
 ## 9. Environment variables (names only)
 Gateway (set by compose): `HOST`, `PORT`, `TRUST_PROXY_HOPS=1`, `ALLOWED_ORIGINS`, `OLLALINK_API_KEY_FILE`,
 `GATEWAY_TOKEN_SECRET_FILE`, `DATABASE_URL_FILE`. Optional tuning in `/etc/translateapp/gateway.env`: the limit and budget
@@ -135,6 +145,17 @@ names in `.env.example` (`SESSIONS_PER_IP_PER_MINUTE`, `REQUESTS_PER_*`, `TTS_*`
 (8000), `TOKEN_TTL_SECONDS`, upstream URLs). Postgres: `POSTGRES_DB`, `POSTGRES_USER`,
 `POSTGRES_PASSWORD_FILE`. Tunnel: `TUNNEL_TOKEN`. Alerts: `ALERT_WEBHOOK_URL`. Clients: web `VITE_API_MODE=live`,
 `VITE_API_BASE_URL`; mobile `EXPO_PUBLIC_API_BASE_URL` (EAS env); desktop CSP origins in `tauri.conf.json`.
+
+Accounts (P2): auth service `AUTH_ENVIRONMENT`, `PUBLIC_ORIGIN`, `BETTER_AUTH_SECRET_FILE`, `AUTH_DATABASE_URL_FILE`,
+`TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY_FILE`, `EMAIL_MODE` (`resend`; staging `capture`), `EMAIL_FROM`,
+`RESEND_API_KEY_FILE`; gateway `LEGACY_SESSIONS=false`, `AUTH_JWKS_URL`, `AUTH_ISSUER`, `AUTH_AUDIENCE`,
+`ASR_SESSION_RECHECK_MS`. `deploy.conf` keys read by `write_env`: `PUBLIC_HOST`, optional `PUBLIC_ORIGIN` (prod must be
+`https://PUBLIC_HOST`), `TURNSTILE_SITE_KEY` (prod: required), `EMAIL_MODE`, `EMAIL_FROM` (prod: required).
+Owner installs in prod, like the OllaLink key (0400, uid 1000): `turnstile_secret` (Turnstile widget secret for the
+production hostname) and `resend_api_key`; `deploy.sh` refuses to deploy without them. Staging gets Cloudflare's
+always-pass Turnstile test keys and captured email: `docker exec translateapp-staging-auth wget -qO- http://127.0.0.1:3001/outbox`.
+Contract/load-test token (a verified account's real password over stdin, never argv):
+`printf '{"email":"…","password":"…"}' | docker exec -i <project>-auth node src/opsToken.ts` → `CONTRACT_TOKEN`.
 
 ## 10. OllaLink connectivity
 Only the gateway holds the partner key (file secret, 0400 uid 1000) and sends it as `X-NH-GPU-Key` over HTTPS/WSS

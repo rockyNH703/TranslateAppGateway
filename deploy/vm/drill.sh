@@ -26,8 +26,8 @@ translate() { # prints the HTTP status of one translation through the edge
 }
 BEFORE=$(foreign_snapshot)
 
-# Start from release A (deploy.sh takes the lock itself, so the drill does not hold it).
-bash "$here/deploy.sh" staging "$A"
+# Start from release A, each release with its own kit (as push.sh deploys it); deploy.sh takes the lock itself.
+bash "$APP_DIR/releases/$A/kit/deploy.sh" staging "$A"
 
 # Budgets persist across restarts (that is drill (c)), so a drill run within the hour of an earlier one would start
 # with an exhausted budget. Start from a clean window: STAGING data only (this script refuses prod).
@@ -81,9 +81,9 @@ latest=$(ls -1t "$BACKUP_DIR"/*.dump | head -1)
 bash "$here/restore.sh" staging "$latest" >/dev/null; result $? "e restore check"
 
 # (f) release B, rollback to A, forward to B
-bash "$here/deploy.sh" staging "$B" >/dev/null; [ "$(current_release)" = "$B" ]; result $? "f deploy B"
+bash "$APP_DIR/releases/$B/kit/deploy.sh" staging "$B" >/dev/null; [ "$(current_release)" = "$B" ]; result $? "f deploy B"
 bash "$here/rollback.sh" staging >/dev/null; [ "$(current_release)" = "$A" ]; result $? "f rollback to A"
-bash "$here/deploy.sh" staging "$B" >/dev/null; [ "$(current_release)" = "$B" ]; result $? "f forward to B"
+bash "$APP_DIR/releases/$B/kit/deploy.sh" staging "$B" >/dev/null; [ "$(current_release)" = "$B" ]; result $? "f forward to B"
 
 # (g) the other applications never changed
 ( compare_foreign "$BEFORE" ) >/dev/null; result $? "g NetSec AI / PadhAI / ncert unchanged"

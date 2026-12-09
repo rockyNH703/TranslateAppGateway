@@ -207,6 +207,11 @@ describe("ASR warm pool", () => {
   it("with ASR_WARM_POOL=0 opens one provider socket per session and nothing between sessions", async () => {
     const { app, logs, url } = await start({ ASR_WARM_POOL: "0" });
     try {
+      // An earlier test's pool may still be completing a handshake under load: count from a quiet provider.
+      for (let last = -1; last !== conns.length; ) {
+        last = conns.length;
+        await sleep(400);
+      }
       const base = conns.length;
       const a = connect(url);
       await a.ready();

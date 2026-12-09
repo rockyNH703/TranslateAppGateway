@@ -51,12 +51,15 @@ bash "$APP_DIR/releases/$A/kit/deploy.sh" staging "$A"
 bash "$APP_DIR/releases/$B/kit/deploy.sh" staging "$B"
 [ "$(current_release)" = "$B" ] || die "release B is not live after its deploy"
 
-# Budgets persist across restarts (that is drill (c)), so a drill run within the hour of an earlier one would start
-# with an exhausted budget. Start from a clean window: STAGING data only (this script refuses prod).
-docker stop "$PROJECT-gateway" >/dev/null
-docker exec "$PROJECT-postgres" psql -U translateapp -d translateapp -qc "DELETE FROM gw.budget_windows" >/dev/null
-docker start "$PROJECT-gateway" >/dev/null
-wait_healthy || die "staging gateway did not come back after the budget reset"
+# Budgets persist across restarts and releases (that is drill (c)), so a drill run within the hour of an earlier one,
+# or release A after (c), would start with an exhausted budget. Clean window: STAGING data only (this script refuses prod).
+reset_budgets() {
+  docker stop "$PROJECT-gateway" >/dev/null
+  docker exec "$PROJECT-postgres" psql -U translateapp -d translateapp -qc "DELETE FROM gw.budget_windows" >/dev/null
+  docker start "$PROJECT-gateway" >/dev/null
+  wait_healthy
+}
+reset_budgets || die "staging gateway did not come back after the budget reset"
 drill_account || die "could not create the drill account on B"
 
 set +e # from here on a failed check is reported, not fatal
@@ -110,6 +113,7 @@ bash "$here/restore.sh" staging "$latest" >/dev/null; result $? "e restore check
 
 # (f) rollback to A (its own compose file and owner login, on the migrated database), then forward to B
 bash "$here/rollback.sh" staging >/dev/null; [ "$(current_release)" = "$A" ]; result $? "f rollback to A"
+reset_budgets # A shares gw.budget_windows with B (both P1+), and (c) exhausted the drill's tiny hourly budget
 [ "$(edge "http://127.0.0.1:$EDGE_PORT/readyz")" = 200 ]; result $? "f A is ready on the migrated database"
 t=$(token); [ "$(translate "$t")" = 200 ]; result $? "f A translates after the rollback"
 ! docker ps --format '{{.Names}}' | grep -qx "$PROJECT-auth"; result $? "f A runs without the auth service"

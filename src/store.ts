@@ -37,6 +37,8 @@ export interface Store {
   addEvents(rows: EventRow[]): Promise<void>;
   /** Deletes event counts older than `before` (epoch ms) and budget windows older than a day. */
   purge(before: number): Promise<void>;
+  /** True when the auth service's login session `sid` exists and has not expired (view gw.active_sessions). */
+  sessionActive(sid: string): Promise<boolean>;
   ping(): Promise<void>;
   close(): Promise<void>;
 }
@@ -101,6 +103,10 @@ export async function createPgStore(connectionString: string, log: Logger): Prom
     async purge(before) {
       await pool.query("DELETE FROM gw.security_events WHERE hour < $1", [new Date(before)]);
       await pool.query("DELETE FROM gw.budget_windows WHERE window_start < now() - interval '1 day'");
+    },
+    async sessionActive(sid) {
+      const { rowCount } = await pool.query("SELECT 1 FROM gw.active_sessions WHERE id = $1 AND expires_at > now()", [sid]);
+      return (rowCount ?? 0) > 0;
     },
     async ping() {
       await pool.query("SELECT 1");

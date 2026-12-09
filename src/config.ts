@@ -14,6 +14,8 @@ export interface Limits {
   asrIdleSeconds: number;
   asrMaxSeconds: number;
   asrAuthTimeoutMs: number;
+  /** How often an open speech session's login session is re-checked (account tokens). */
+  asrSessionRecheckMs: number;
   asrConnectsPerIpPerMinute: number;
   asrSocketsPerIp: number;
   ttsPerIpPerMinute: number;
@@ -164,6 +166,7 @@ export function loadConfig(env: Env = process.env): Config {
       asrIdleSeconds: int(env, "ASR_IDLE_SECONDS", 20, 5, 600),
       asrMaxSeconds: int(env, "ASR_MAX_SECONDS", 600, 10, 7_200),
       asrAuthTimeoutMs: int(env, "ASR_AUTH_TIMEOUT_MS", 5000, 100, 60_000),
+      asrSessionRecheckMs: int(env, "ASR_SESSION_RECHECK_MS", 30_000, 100, 300_000),
       // client_id is chosen by the client, so per-IP limits and global budgets are the binding ones.
       asrConnectsPerIpPerMinute: int(env, "ASR_CONNECTS_PER_IP_PER_MINUTE", 30, 1, 10_000),
       asrSocketsPerIp: int(env, "ASR_SOCKETS_PER_IP", 4, 1, 1_000),

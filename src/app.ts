@@ -11,6 +11,7 @@ import { createJwtVerifier } from "./jwt.ts";
 import { createPersistence } from "./persistence.ts";
 import { Budget, KeyedBudget, RateLimiter } from "./rateLimit.ts";
 import { createRoutes, type RequestTiming } from "./routes.ts";
+import { createSessionCheck } from "./sessions.ts";
 import type { Store } from "./store.ts";
 import { createUpstream, type Logger } from "./upstream.ts";
 
@@ -66,7 +67,9 @@ export function createApp(config: Config, options: AppOptions = {}): App {
   };
   const upstream = createUpstream(config.ollalinkKey, log, options.fetchImpl);
   const verifier = config.auth ? createJwtVerifier(config.auth, options.fetchImpl ?? fetch, log) : null;
-  const authenticate = createAuthenticator(config, verifier);
+  let store = options.store ?? null;
+  const checkSession = createSessionCheck(() => store, log);
+  const authenticate = createAuthenticator(config, verifier, checkSession);
   const catalog = createCatalog(config, upstream);
   const limiters = {
     sessionsPerIp: new RateLimiter(config.limits.sessionsPerIpPerMinute),
@@ -87,7 +90,7 @@ export function createApp(config: Config, options: AppOptions = {}): App {
   const asrConnectsPerIp = new RateLimiter(config.limits.asrConnectsPerIpPerMinute);
   const handle = createRoutes({ config, catalog, upstream, limiters, budgets, authenticate, log });
   const persistence = createPersistence(
-    options.store ?? null,
+    store,
     {
       global: { translate: budgets.translateChars, tts: budgets.ttsChars },
       perIp: {
@@ -107,6 +110,7 @@ export function createApp(config: Config, options: AppOptions = {}): App {
     connectsPerIp: asrConnectsPerIp,
     log,
     authenticate,
+    checkSession,
     openUpstream: options.openUpstream,
     audit: (reason, ipFingerprint) => persistence.record(`asr_${reason}`, ipFingerprint),
   });
@@ -194,7 +198,10 @@ export function createApp(config: Config, options: AppOptions = {}): App {
       keepWarm ??= setInterval(() => catalog.refresh().catch(warmFailed), CATALOG_REFRESH_MS);
       keepWarm.unref();
     },
-    attachStore: (store) => persistence.attach(store),
+    attachStore: (late) => {
+      store ??= late; // session checks use it from now on
+      return persistence.attach(late);
+    },
     warmSpeech: () => asr.warm(),
     // Graceful: stop accepting, let in-flight requests finish (bounded), end live speech sessions, flush budgets.
     close: async () => {

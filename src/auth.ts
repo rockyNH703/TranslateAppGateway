@@ -3,6 +3,7 @@ import type { Platform } from "../contract/api.ts";
 import type { Config } from "./config.ts";
 import { HttpError } from "./errors.ts";
 import type { JwtVerifier } from "./jwt.ts";
+import type { SessionCheck } from "./sessions.ts";
 
 export interface TokenClaims {
   /** client_id */
@@ -67,15 +68,22 @@ export interface Principal {
   sub: string;
   kind: "legacy" | "user";
   plt?: Platform;
+  /** Account tokens: the auth service's login session, re-checked while a speech session stays open. */
+  sid?: string;
 }
 
 export type Authenticate = (token: string) => Promise<Principal>;
 
 /**
  * One entry point for every token: legacy HS256 sessions (only while LEGACY_SESSIONS is on, recognised by their fixed
- * header) and the auth service's Ed25519 JWTs (verified offline against its JWKS).
+ * header) and the auth service's Ed25519 JWTs (verified offline against its JWKS), whose login session must still be
+ * active: checked on every request, after the verified-token cache, so a sign-out or revocation ends access within 30 s.
  */
-export function createAuthenticator(config: Pick<Config, "tokenSecret" | "legacySessions">, verifier: JwtVerifier | null): Authenticate {
+export function createAuthenticator(
+  config: Pick<Config, "tokenSecret" | "legacySessions">,
+  verifier: JwtVerifier | null,
+  checkSession: SessionCheck,
+): Authenticate {
   return async (token) => {
     if (token.startsWith(`${HEADER}.`)) {
       if (!config.legacySessions) throw new HttpError(401, "unauthorized", "Anonymous sessions have ended. Sign in to continue.");
@@ -83,7 +91,8 @@ export function createAuthenticator(config: Pick<Config, "tokenSecret" | "legacy
       return { sub: claims.sub, kind: "legacy", plt: claims.plt };
     }
     if (!verifier) throw new HttpError(401, "unauthorized", "Invalid session token.");
-    const { sub } = await verifier.verify(token);
-    return { sub: `u:${sub}`, kind: "user" };
+    const { sub, sid } = await verifier.verify(token);
+    await checkSession(sid);
+    return { sub: `u:${sub}`, kind: "user", sid };
   };
 }

@@ -46,6 +46,7 @@ function fakeStore(initial: BudgetRow[] = [], table = sharedTable()) {
       events.push(e.map((x) => ({ ...x })));
     },
     purge: async () => undefined,
+    sessionActive: async () => true,
     ping: async () => {
       if (down) throw new Error("connection refused");
     },

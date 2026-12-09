@@ -26,8 +26,11 @@ translate() { # prints the HTTP status of one translation through the edge
 }
 BEFORE=$(foreign_snapshot)
 
-# Start from release A, each release with its own kit (as push.sh deploys it); deploy.sh takes the lock itself.
+# Release A (the one in production), then B on top of it: the forward migration runs on A's data, and the checks
+# below run against B. Each release is deployed with its own kit (as push.sh does); deploy.sh takes the lock itself.
 bash "$APP_DIR/releases/$A/kit/deploy.sh" staging "$A"
+bash "$APP_DIR/releases/$B/kit/deploy.sh" staging "$B"
+[ "$(current_release)" = "$B" ] || die "release B is not live after its deploy"
 
 # Budgets persist across restarts (that is drill (c)), so a drill run within the hour of an earlier one would start
 # with an exhausted budget. Start from a clean window: STAGING data only (this script refuses prod).
@@ -80,9 +83,10 @@ bash "$here/backup.sh" staging >/dev/null; result $? "e backup"
 latest=$(ls -1t "$BACKUP_DIR"/*.dump | head -1)
 bash "$here/restore.sh" staging "$latest" >/dev/null; result $? "e restore check"
 
-# (f) release B, rollback to A, forward to B
-bash "$APP_DIR/releases/$B/kit/deploy.sh" staging "$B" >/dev/null; [ "$(current_release)" = "$B" ]; result $? "f deploy B"
+# (f) rollback to A (its own compose file and owner login, on the migrated database), then forward to B
 bash "$here/rollback.sh" staging >/dev/null; [ "$(current_release)" = "$A" ]; result $? "f rollback to A"
+[ "$(edge "http://127.0.0.1:$EDGE_PORT/readyz")" = 200 ]; result $? "f A is ready on the migrated database"
+t=$(token); [ "$(translate "$t")" = 200 ]; result $? "f A translates after the rollback"
 bash "$APP_DIR/releases/$B/kit/deploy.sh" staging "$B" >/dev/null; [ "$(current_release)" = "$B" ]; result $? "f forward to B"
 
 # (g) the other applications never changed

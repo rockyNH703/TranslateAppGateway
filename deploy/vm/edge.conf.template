@@ -14,6 +14,9 @@ map $http_cf_connecting_ip $client_ip { default $http_cf_connecting_ip; "" $remo
 # index.html (`/` and every SPA fallback) is revalidated on each load, so a deploy never leaves browsers on a stale index
 # that points at removed hashed assets. An empty value adds no header (assets keep `expires`, the API its own no-store).
 map $uri $index_cache_control { /index.html "no-cache"; default ""; }
+# During a hostname move (deploy.conf LEGACY_HOSTS) pages on an old name redirect to the public name; the old name's API,
+# assets and live speech keep working, so tabs already open there are not cut off.
+map $host $legacy_page { default 1; __PUBLIC_HOST__ 0; }
 
 # Unknown Host headers (DNS rebinding, scanners) get nothing (SEC-GW-019).
 server {
@@ -24,14 +27,14 @@ server {
 
 server {
   listen 8080;
-  server_name __PUBLIC_HOST__;
+  server_name __PUBLIC_HOST__ __LEGACY_HOSTS__;
   access_log /dev/stdout translateapp;
   client_max_body_size 64k;
   # Resolve the gateway per request (Docker DNS), so a restarted gateway with a new address is found at once.
   resolver 127.0.0.11 valid=10s ipv6=off;
   set $gateway gateway:8787;
 
-  add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss://__PUBLIC_HOST__; media-src 'self' blob:; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" always;
+  add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss://$host; media-src 'self' blob:; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" always;
   add_header Strict-Transport-Security "max-age=31536000" always;
   add_header X-Content-Type-Options nosniff always;
   add_header Referrer-Policy no-referrer always;
@@ -81,6 +84,7 @@ server {
   }
 
   location / {
+    if ($legacy_page) { return 302 https://__PUBLIC_HOST__$uri; }
     root /usr/share/nginx/html;
     try_files $uri /index.html; # single-page app
   }

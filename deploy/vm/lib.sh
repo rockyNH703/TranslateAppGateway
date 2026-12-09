@@ -126,16 +126,27 @@ current_release() {
   sed -n 's/^RELEASE=//p' "$APP_DIR/.env"
 }
 
+# legacy_hosts: earlier public names still served while users move to PUBLIC_HOST (deploy.conf LEGACY_HOSTS=, space
+# separated; may be empty). Their pages redirect to PUBLIC_HOST; their API, assets and live speech keep working.
+legacy_hosts() {
+  local hosts h
+  hosts=$(sed -n 's/^LEGACY_HOSTS=//p' "$ETC_DIR/deploy.conf" 2>/dev/null || true)
+  for h in $hosts; do [[ "$h" =~ ^[a-z0-9.-]+$ ]] || die "invalid hostname '$h' in LEGACY_HOSTS"; done
+  echo $hosts
+}
+
 write_env() { # write_env <release> <file>
-  local public_host
+  local public_host legacy_origins="" h
   public_host=$(sed -n 's/^PUBLIC_HOST=//p' "$ETC_DIR/deploy.conf")
   [[ "$public_host" =~ ^[a-z0-9.-]+$ ]] || die "PUBLIC_HOST in $ETC_DIR/deploy.conf is missing or invalid"
+  for h in $(legacy_hosts); do legacy_origins="$legacy_origins,https://$h"; done
   umask 077
   cat >"$2" <<EOF
 COMPOSE_PROJECT_NAME=$PROJECT
 RELEASE=$1
 EDGE_PORT=$EDGE_PORT
 PUBLIC_HOST=$public_host
+LEGACY_ORIGINS=$legacy_origins
 APP_DIR=$APP_DIR
 ETC_DIR=$ETC_DIR
 EOF
@@ -144,7 +155,9 @@ EOF
 # render_edge <release dir> <hostname>: writes the release's edge config for that public hostname.
 render_edge() {
   [[ "$2" =~ ^[a-z0-9.-]+$ ]] || die "invalid hostname '$2'"
-  sed "s/__PUBLIC_HOST__/$2/g" "$1/kit/edge.conf.template" |
+  local legacy
+  legacy=$(legacy_hosts)
+  sed -e "s/__PUBLIC_HOST__/$2/g" -e "s/__LEGACY_HOSTS__/$legacy/g" "$1/kit/edge.conf.template" |
     { if [ "$ENVIRONMENT" = staging ]; then grep -v '# prod-only'; else cat; fi; } >"$1/edge.conf"
   chmod 0644 "$1/edge.conf"
 }

@@ -1,11 +1,12 @@
 # TranslateApp's OWN Cloudflare tunnel (token from the owner's dashboard). Separate from cloudflared.service
 # (ayur.namahos.com) and netsecai-cloudflared.service; never created with `cloudflared service install` (D-020 #7).
-# The dashboard routes the public hostname to http://127.0.0.1:4800.
+# The tunnel's remote configuration routes the public hostname to http://127.0.0.1:4800. It may run next to the quick
+# tunnel during a hostname move (old name kept as LEGACY_HOSTS); retire that with
+# `systemctl disable --now translateapp-quicktunnel` once nobody uses the old name (install-units.sh does it too).
 [Unit]
 Description=TranslateApp Cloudflare tunnel
 After=network-online.target docker.service
 Wants=network-online.target
-Conflicts=translateapp-quicktunnel.service
 
 [Service]
 # cloudflared.env holds TUNNEL_TOKEN=... (0600 root); the token never appears on the command line.

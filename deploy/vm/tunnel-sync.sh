@@ -6,6 +6,12 @@
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 init_env "${1:-}"
+# With the named tunnel (stable name) configured, the public name is fixed in deploy.conf: a quick tunnel still running
+# for a hostname move must not take it over.
+if [ -s /etc/translateapp/cloudflared.env ]; then
+  log "named tunnel configured: PUBLIC_HOST stays $(sed -n 's/^PUBLIC_HOST=//p' "$ETC_DIR/deploy.conf")"
+  exit 0
+fi
 host=""
 for _ in $(seq 1 60); do
   host=$(curl -fsS -m 3 http://127.0.0.1:20251/quicktunnel 2>/dev/null | sed -n 's/.*"hostname":"\([^"]*\)".*/\1/p') || true

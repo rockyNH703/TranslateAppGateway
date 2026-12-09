@@ -50,7 +50,7 @@ services:
       HOST: 0.0.0.0
       PORT: "8787"
       TRUST_PROXY_HOPS: "1" # edge rebuilds X-Forwarded-For from CF-Connecting-IP (D-016)
-      ALLOWED_ORIGINS: https://${PUBLIC_HOST},tauri://localhost,http://tauri.localhost
+      ALLOWED_ORIGINS: https://${PUBLIC_HOST}${LEGACY_ORIGINS:-},tauri://localhost,http://tauri.localhost # LEGACY_ORIGINS: hostname move (lib.sh)
       OLLALINK_API_KEY_FILE: /run/secrets/ollalink_api_key
       GATEWAY_TOKEN_SECRET_FILE: /run/secrets/gateway_token_secret
       DATABASE_URL_FILE: /run/secrets/database_url

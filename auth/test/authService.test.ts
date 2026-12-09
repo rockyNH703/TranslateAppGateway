@@ -117,6 +117,8 @@ describe("auth service", () => {
     const body = { name: "A", email: "nocaptcha@example.test", password: PASSWORD };
     expect((await post("/v1/auth/sign-up/email", body)).status).toBe(400);
     expect((await post("/v1/auth/sign-up/email", body, { captcha: "fail" })).status).toBe(403);
+    // Resending the verification email is captcha-gated too (mail bombing, sender reputation).
+    expect((await post("/v1/auth/send-verification-email", { email: "nocaptcha@example.test", callbackURL: "/" })).status).toBe(400);
   });
 
   it("refuses passwords shorter than 10 characters", async () => {

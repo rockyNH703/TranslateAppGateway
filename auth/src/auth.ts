@@ -89,7 +89,7 @@ export function createAuth(config: AuthServiceConfig, deps: AuthDeps) {
       captcha({
         provider: "cloudflare-turnstile",
         secretKey: config.turnstile.secretKey,
-        endpoints: ["/sign-up/email", "/sign-in/email", "/request-password-reset"],
+        endpoints: ["/sign-up/email", "/sign-in/email", "/request-password-reset", "/send-verification-email"],
         ...(config.environment === "prod" ? { allowedHostnames: [host] } : {}),
         ...(deps.siteVerifyURL ? { siteVerifyURLOverride: deps.siteVerifyURL } : {}),
       }),

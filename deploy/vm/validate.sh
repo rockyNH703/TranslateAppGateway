@@ -74,6 +74,8 @@ sed -n '/^log_format/,/;$/p' edge.conf.template | grep -q '"path":"\$log_path"' 
 awk '/location \/v1\/auth\/ \{/,/^  \}/' edge.conf.template | grep -q 'limit_req zone=auth' &&
   awk '/location \/v1\/auth\/ \{/,/^  \}/' edge.conf.template | grep -q 'return 403; } # prod-only' &&
   pass "edge: /v1/auth rate-limited and tunnel-only in prod" || fail "edge /v1/auth limits"
+grep -q '^  error_log /dev/stderr crit;' edge.conf.template && grep -q '^  limit_req_log_level warn;' edge.conf.template &&
+  pass "edge: error log never quotes request lines with tokens" || fail "edge error_log level"
 grep -q '^  client_body_buffer_size 64k;' edge.conf.template && pass "edge: request bodies never written to temp files" || fail "edge client_body_buffer_size"
 grep -q 'return 444' edge.conf.template && grep -q 'X-Forwarded-For $client_ip' edge.conf.template && pass "edge: unknown Host dropped, XFF rebuilt" || fail "edge host/xff"
 sed -n '/^log_format/,/;$/p' edge.conf.template | grep -q '\$request_uri\|\$request\b\|\$args\|\$http_sec_websocket_protocol' && fail "edge log may contain query/token" || pass "edge log has no query string or WS token"

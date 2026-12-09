@@ -6,7 +6,7 @@ import type { Logger } from "./upstream.ts";
 export type SessionCheck = (sid: string, fresh?: boolean) => Promise<void>;
 
 const CACHE_MS = 30_000; // a sign-out or revocation takes effect within this long
-const GRACE_MS = 5 * 60_000; // while the database is down, a session confirmed this recently stays allowed
+const GRACE_MS = 60_000; // while the database is down, a session confirmed this recently stays allowed (revocation lag ≤ 60 s)
 const MAX_SESSIONS = 10_000;
 
 const ended = () => new HttpError(401, "unauthorized", "Session ended. Sign in again.");

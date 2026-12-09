@@ -151,6 +151,7 @@ write_env() { # write_env <release> <file>
     site_key=$(conf_value TURNSTILE_SITE_KEY)
     email_mode=$(conf_value EMAIL_MODE resend)
     [ "$origin" = "https://$public_host" ] || die "prod PUBLIC_ORIGIN must be https://$public_host"
+    [ "$site_key" != 1x00000000000000000000AA ] || die "prod TURNSTILE_SITE_KEY is Cloudflare's test key"
   fi
   email_from=$(conf_value EMAIL_FROM)
   [ -n "$site_key" ] || die "TURNSTILE_SITE_KEY missing in $ETC_DIR/deploy.conf (owner creates the Turnstile widget)"

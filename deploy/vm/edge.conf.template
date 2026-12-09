@@ -35,6 +35,10 @@ server {
   listen 8080;
   server_name __PUBLIC_HOST__ __LEGACY_HOSTS__;
   access_log /dev/stdout translateapp;
+  # nginx's error lines quote the whole request line (verify-email and reset tokens): critical errors only, and
+  # rate-limit refusals are not logged at all (the access log records the 429 without the query string).
+  error_log /dev/stderr crit;
+  limit_req_log_level warn;
   client_max_body_size 64k;
   client_body_buffer_size 64k; # = the body limit: request bodies stay in memory, never in nginx temp files (privacy)
   # Resolve the gateway per request (Docker DNS), so a restarted gateway with a new address is found at once.

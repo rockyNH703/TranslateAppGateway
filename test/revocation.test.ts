@@ -1,5 +1,5 @@
 // P2 (mandatory accounts): every account token's login session (claim sid) is checked against gw.active_sessions after
-// the verified-token cache, with a 30 s answer cache and a 5 minute grace for confirmed sessions while the database is
+// the verified-token cache, with a 30 s answer cache and a 60 s grace for confirmed sessions while the database is
 // down; open speech sessions are re-checked and closed with 4401 once their session ends. Every /v1 route needs a token.
 import type { AddressInfo } from "node:net";
 import { type CryptoKey, exportJWK, generateKeyPair, type JWK, SignJWT } from "jose";
@@ -166,19 +166,19 @@ describe("session revocation (gw.active_sessions)", () => {
     db.active.add("s-unknown");
     const t0 = Date.now();
     vi.useFakeTimers({ toFake: ["Date"], now: t0 });
-    const known = await jwt("s-known", { exp: Math.floor(t0 / 1000) + 3600 }); // outlives the 5 minutes below
+    const known = await jwt("s-known", { exp: Math.floor(t0 / 1000) + 3600 }); // outlives the minutes below
     expect((await languages(base, known)).status).toBe(200);
     db.setDown(true);
-    vi.setSystemTime(t0 + 60_000); // cache expired; database down; confirmed a minute ago
+    vi.setSystemTime(t0 + 45_000); // cache expired; database down; confirmed 45 s ago (inside the 60 s grace)
     expect((await languages(base, known)).status).toBe(200);
     const unknown = await languages(base, await jwt("s-unknown"));
     expect(unknown.status).toBe(503);
     expect(unknown.headers.get("retry-after")).toBe("5");
     expect((await errorOf(unknown)).code).toBe("auth_unavailable");
-    vi.setSystemTime(t0 + 5 * 60_000 + 1_000); // the last confirmation is now over 5 minutes old
+    vi.setSystemTime(t0 + 61_000); // the last confirmation is now over 60 s old
     expect((await languages(base, known)).status).toBe(503);
     db.setDown(false);
-    vi.setSystemTime(t0 + 5 * 60_000 + 40_000);
+    vi.setSystemTime(t0 + 100_000);
     expect((await languages(base, known)).status).toBe(200);
   });
 

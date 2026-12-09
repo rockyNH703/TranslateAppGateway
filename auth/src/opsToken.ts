@@ -20,6 +20,8 @@ async function main() {
   const { email, password } = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { email?: string; password?: string };
   if (typeof email !== "string" || typeof password !== "string") throw new Error("stdin must be {\"email\":...,\"password\":...}");
   const config = loadAuthConfig();
+  // Skips Turnstile and the per-address limits, so in prod it needs an explicit, per-run opt-in.
+  if (config.environment === "prod" && process.env.OPS_TOKEN_CONFIRM !== "prod") throw new Error("prod: set OPS_TOKEN_CONFIRM=prod (docker exec -e) to mint a token");
   const pool = new Pool({ connectionString: config.databaseUrl ?? undefined, max: 1, options: "-c search_path=auth" });
   try {
     const auth = createAuth(config, { database: pool, mailer: createCaptureMailer(), log: () => {} });

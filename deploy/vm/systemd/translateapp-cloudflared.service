@@ -11,7 +11,8 @@ Wants=network-online.target
 [Service]
 # cloudflared.env holds TUNNEL_TOKEN=... (0600 root); the token never appears on the command line.
 EnvironmentFile=/etc/translateapp/cloudflared.env
-ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel --config /dev/null --metrics 127.0.0.1:20251 run
+# Metrics on 20252: the quick tunnel keeps 20251 (tunnel-sync.sh reads its name there) while both run during a move.
+ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel --config /dev/null --metrics 127.0.0.1:20252 run
 Restart=on-failure
 RestartSec=5
 DynamicUser=yes

@@ -6,7 +6,7 @@
 Description=TranslateApp Cloudflare quick tunnel
 After=network-online.target docker.service
 Wants=network-online.target
-Conflicts=translateapp-cloudflared.service
+# No Conflicts= with translateapp-cloudflared: both run side by side while users move to the named tunnel's hostname.
 
 [Service]
 ExecStart=/usr/bin/cloudflared --no-autoupdate tunnel --config /dev/null --metrics 127.0.0.1:20251 --url http://127.0.0.1:4800

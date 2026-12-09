@@ -61,15 +61,23 @@ All containers: read-only root, `cap_drop: ALL`, `no-new-privileges`, `memswap_l
 |---|---|---|
 | 4800 | 127.0.0.1 | prod edge (the only TranslateApp host port) |
 | 4801 | 127.0.0.1 | staging edge |
-| 20251 | 127.0.0.1 | TranslateApp tunnel metrics |
+| 20251 | 127.0.0.1 | TranslateApp quick-tunnel metrics (`tunnel-sync.sh` reads the name here) |
+| 20252 | 127.0.0.1 | TranslateApp named-tunnel metrics (both tunnels can run during a hostname move) |
 Gateway (8787) and Postgres (5432) listen only inside Docker networks.
 
 ## 6. Domain, DNS, TLS and tunnel
 **Current mode (owner decision D-021, 2026-12-07): Cloudflare quick tunnel.** `translateapp-quicktunnel.service` runs`cloudflared tunnel --url http://127.0.0.1:4800 --metrics 127.0.0.1:20251` (no account, no DNS, no token). The publicname is a random `*.trycloudflare.com` that changes on every tunnel restart (reboot, crash); `tunnel-sync.sh` (run bythe unit after start) reads it from `127.0.0.1:20251/quicktunnel`, stores it in `/etc/translateapp/deploy.conf` and`/opt/translateapp/PUBLIC_URL`, re-renders the edge and recreates edge + gateway so `server_name` and`ALLOWED_ORIGINS` follow. The web app calls its gateway same-origin, so it keeps working after a name change; desktop andmobile builds cannot be pointed at a changing name. Cloudflare positions quick tunnels for testing: no uptime guarantee,a concurrency limit, and no Server-Sent Events (clients use JSON translate; WebSockets work). The named-tunnel setupbelow stays the recommended production setup; `install-units.sh` switches to it when a token exists.
-- Hostname `translate.namahos.com` on the owner's existing Cloudflare zone, served by a **new** named tunnel created by
-  the owner in the Cloudflare dashboard (public hostname → `http://127.0.0.1:4800`). Only the tunnel token is placed in
-  `/etc/translateapp/cloudflared.env`. TLS terminates at Cloudflare (HTTPS + WSS); the tunnel is outbound-only, so no
-  inbound port or certificate on the VM. Never `cloudflared service install` (would rewrite the existing unit).
+- Target hostname (owner, 2026-12-09): `login.ollatranslate.com` on the zone `ollatranslate.com` (apex and `www` are the
+  marketing site on Cloudflare Pages and are never touched). Served by a **new** remotely-managed named tunnel
+  `translateapp` (ingress `login.ollatranslate.com` → `http://127.0.0.1:4800`, catch-all 404) and a proxied CNAME
+  `login` → `<tunnel id>.cfargotunnel.com`; creating the tunnel needs an API token with Account › Cloudflare Tunnel ›
+  Edit (Zone DNS Edit alone gets 403). Only the tunnel token is placed in `/etc/translateapp/cloudflared.env` (0600).
+  Move: `deploy.conf` gets `PUBLIC_HOST=login.ollatranslate.com` and `LEGACY_HOSTS=<old quick-tunnel name>` (backup
+  `deploy.conf.pre-hostname`), deploy, then `install-units.sh prod` from the release kit starts the named tunnel and
+  leaves the quick tunnel running for the old name (metrics 20252 vs 20251, no `Conflicts=`). Rollback: restore
+  `deploy.conf.pre-hostname`, `systemctl disable --now translateapp-cloudflared`, move `cloudflared.env` aside, deploy.
+  TLS terminates at Cloudflare (HTTPS + WSS); the tunnel is outbound-only, so no inbound port or certificate on the VM.
+  Never `cloudflared service install` (would rewrite the existing unit).
 - Cloudflare settings to confirm: WebSockets on (default), no caching on `/v1/*`, SSL "Full".
 
 ## 7. API gateway

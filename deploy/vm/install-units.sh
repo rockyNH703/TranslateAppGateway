@@ -20,8 +20,13 @@ systemctl enable --now translateapp-backup.timer translateapp-healthcheck.timer
 exec 9>&-
 # Named tunnel (stable name) when the owner has provided a token; otherwise the quick tunnel (D-021).
 if [ -s /etc/translateapp/cloudflared.env ]; then
-  systemctl disable --now translateapp-quicktunnel.service 2>/dev/null || true
   systemctl enable --now translateapp-cloudflared.service
+  # During a hostname move (LEGACY_HOSTS set) the quick tunnel keeps serving the old name; retire it by hand later.
+  if [ -n "$(legacy_hosts)" ]; then
+    log "quick tunnel left as is for the old name(s); retire with: systemctl disable --now translateapp-quicktunnel"
+  else
+    systemctl disable --now translateapp-quicktunnel.service 2>/dev/null || true
+  fi
 else
   systemctl enable --now translateapp-quicktunnel.service
   log "quick tunnel up; public address: $(cat /opt/translateapp/PUBLIC_URL 2>/dev/null || echo 'see journalctl -u translateapp-quicktunnel')"

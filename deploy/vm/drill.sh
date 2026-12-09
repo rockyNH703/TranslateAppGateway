@@ -15,10 +15,29 @@ fails=0
 result() { if [ "$1" = 0 ]; then echo "PASS $2"; else echo "FAIL $2"; fails=$((fails + 1)); fi; }
 host=$(sed -n 's/^PUBLIC_HOST=//p' "$ETC_DIR/deploy.conf")
 edge() { curl -s -o /dev/null -w '%{http_code}' -m 15 -H "Host: $host" "$@"; }
+# A gateway token: a legacy session while the live release still offers them (A), else (P2, B) a 5-minute account token
+# for the drill account, minted inside the auth container from its password over stdin.
+DRILL_EMAIL="drill-$(date +%s)@example.test"
+DRILL_PW=$(openssl rand -hex 16)
 token() {
-  curl -s -m 10 -H "Host: $host" -H 'Content-Type: application/json' \
+  local legacy
+  legacy=$(curl -s -m 10 -H "Host: $host" -H 'Content-Type: application/json' \
     -d '{"client_id":"00000000-0000-4000-8000-000000000001","platform":"web"}' \
-    "http://127.0.0.1:$EDGE_PORT/v1/session" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p'
+    "http://127.0.0.1:$EDGE_PORT/v1/session" | sed -n 's/.*"token":"\([^"]*\)".*/\1/p')
+  if [ -n "$legacy" ]; then printf '%s' "$legacy"; return; fi
+  printf '{"email":"%s","password":"%s"}' "$DRILL_EMAIL" "$DRILL_PW" | docker exec -i "$PROJECT-auth" node src/opsToken.ts
+}
+# Signs up and verifies the drill account on the live P2 release (staging: Turnstile test keys, captured email).
+drill_account() {
+  local origin link
+  origin=$(sed -n 's/^PUBLIC_ORIGIN=//p' "$APP_DIR/.env")
+  curl -s -o /dev/null -m 10 -H "Host: $host" -H "Origin: $origin" -H 'Content-Type: application/json' -H 'x-captcha-response: drill' \
+    -d "{\"name\":\"Drill\",\"email\":\"$DRILL_EMAIL\",\"password\":\"$DRILL_PW\",\"callbackURL\":\"/\"}" \
+    "http://127.0.0.1:$EDGE_PORT/v1/auth/sign-up/email"
+  sleep 1
+  link=$(docker exec "$PROJECT-auth" wget -qO- http://127.0.0.1:3001/outbox | grep -o 'http[^" ]*verify-email[^" ]*' | tail -1)
+  [ -n "$link" ] || return 1
+  [ "$(edge -H "Origin: $origin" "http://127.0.0.1:$EDGE_PORT/${link#*://*/}")" = 302 ]
 }
 translate() { # prints the HTTP status of one translation through the edge
   edge -H "Authorization: Bearer $1" -H 'Content-Type: application/json' -d '{"text":"Good morning","target":"es"}' \
@@ -38,6 +57,7 @@ docker stop "$PROJECT-gateway" >/dev/null
 docker exec "$PROJECT-postgres" psql -U translateapp -d translateapp -qc "DELETE FROM gw.budget_windows" >/dev/null
 docker start "$PROJECT-gateway" >/dev/null
 wait_healthy || die "staging gateway did not come back after the budget reset"
+drill_account || die "could not create the drill account on B"
 
 set +e # from here on a failed check is reported, not fatal
 
@@ -54,9 +74,10 @@ users=$(docker exec "$PROJECT-postgres" psql -X -U translateapp -d translateapp 
   "SELECT DISTINCT usename FROM pg_stat_activity WHERE application_name = 'translateapp-gateway'")
 [ "$users" = gw_rw ]; result $? "a gateway connects only as gw_rw (${users:-no connection})"
 
-# (b) database down: API still serves, readiness says so, recovers
+# (b) database down: API still serves sessions confirmed in the last minute, readiness says so, recovers
+t=$(token); translate "$t" >/dev/null # confirms the drill session (tokens are minted from the database)
 docker stop "$PROJECT-postgres" >/dev/null
-t=$(token); [ "$(translate "$t")" = 200 ]; result $? "b translate 200 while the DB is down"
+[ "$(translate "$t")" = 200 ]; result $? "b translate 200 while the DB is down (recently confirmed session)"
 [ "$(edge "http://127.0.0.1:$EDGE_PORT/readyz")" = 503 ]; result $? "b readyz 503 while the DB is down"
 docker start "$PROJECT-postgres" >/dev/null
 ok=1; for _ in $(seq 1 20); do [ "$(edge "http://127.0.0.1:$EDGE_PORT/readyz")" = 200 ] && { ok=0; break; }; sleep 2; done
@@ -75,8 +96,12 @@ head -c 71680 /dev/zero | tr '\0' 'a' >/tmp/translateapp-drill-body
 [ "$(edge -H 'Content-Type: application/json' --data-binary @/tmp/translateapp-drill-body "http://127.0.0.1:$EDGE_PORT/v1/translate")" = 413 ]; result $? "d 70 KB body -> 413"
 rm -f /tmp/translateapp-drill-body
 [ "$(curl -s -o /dev/null -w '%{http_code}' -m 5 -H 'Host: evil.example' "http://127.0.0.1:$EDGE_PORT/")" = 000 ]; result $? "d unknown Host -> connection closed"
-[ "$(edge -H 'CF-Connecting-IP: 203.0.113.7' "http://127.0.0.1:$EDGE_PORT/v1/session" -X POST -H 'Content-Type: application/json' -d '{"client_id":"00000000-0000-4000-8000-000000000002","platform":"web"}')" = 201 ]
+t=$(token); [ "$(edge -H 'CF-Connecting-IP: 203.0.113.7' -H "Authorization: Bearer $t" "http://127.0.0.1:$EDGE_PORT/v1/languages")" = 200 ]
 result $? "d /v1 with a CF header works"
+# (d2) accounts mandatory on B: no anonymous sessions, no unauthenticated API
+[ "$(edge -X POST -H 'Content-Type: application/json' -d '{"client_id":"00000000-0000-4000-8000-000000000003","platform":"web"}' "http://127.0.0.1:$EDGE_PORT/v1/session")" = 410 ]
+result $? "d2 POST /v1/session -> 410 on B"
+[ "$(edge "http://127.0.0.1:$EDGE_PORT/v1/languages")" = 401 ]; result $? "d2 /v1/languages without a token -> 401 on B"
 
 # (e) backup and restore check
 bash "$here/backup.sh" staging >/dev/null; result $? "e backup"
@@ -87,7 +112,10 @@ bash "$here/restore.sh" staging "$latest" >/dev/null; result $? "e restore check
 bash "$here/rollback.sh" staging >/dev/null; [ "$(current_release)" = "$A" ]; result $? "f rollback to A"
 [ "$(edge "http://127.0.0.1:$EDGE_PORT/readyz")" = 200 ]; result $? "f A is ready on the migrated database"
 t=$(token); [ "$(translate "$t")" = 200 ]; result $? "f A translates after the rollback"
+! docker ps --format '{{.Names}}' | grep -qx "$PROJECT-auth"; result $? "f A runs without the auth service"
 bash "$APP_DIR/releases/$B/kit/deploy.sh" staging "$B" >/dev/null; [ "$(current_release)" = "$B" ]; result $? "f forward to B"
+t=$(token); [ "$(edge -H "Authorization: Bearer $t" "http://127.0.0.1:$EDGE_PORT/v1/languages")" = 200 ]
+result $? "f B serves the account created before the rollback"
 
 # (g) the other applications never changed
 ( compare_foreign "$BEFORE" ) >/dev/null; result $? "g NetSec AI / PadhAI / ncert unchanged"

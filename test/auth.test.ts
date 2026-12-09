@@ -10,6 +10,7 @@ import { createApp } from "../src/app.ts";
 import { createJwtVerifier } from "../src/jwt.ts";
 import { signToken } from "../src/auth.ts";
 import { loadConfig } from "../src/config.ts";
+import type { Store } from "../src/store.ts";
 
 const SECRET = "a".repeat(40);
 const ISSUER = "https://auth.verba.test";
@@ -62,9 +63,21 @@ const baseEnv = {
   AUTH_AUDIENCE: AUDIENCE,
 };
 
+// Every login session is active here; revocation itself is covered in revocation.test.ts.
+const sessions: Store = {
+  loadBudgets: async () => [],
+  addBudgets: async () => [],
+  addEvents: async () => undefined,
+  purge: async () => undefined,
+  sessionActive: async () => true,
+  ping: async () => undefined,
+  close: async () => undefined,
+};
+
 async function start(env: Record<string, string>) {
   const app = createApp(loadConfig({ ...baseEnv, OLLALINK_ASR_WS_URL: `ws://127.0.0.1:${(provider.address() as AddressInfo).port}`, ...env }), {
     fetchImpl: fakeFetch,
+    store: sessions,
     log: (level, message, fields = {}) => void logs.push({ level, message, fields }),
   });
   await app.init();

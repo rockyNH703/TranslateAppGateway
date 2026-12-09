@@ -381,6 +381,7 @@ describe("audit 2026-12-09 regressions", () => {
       },
       addEvents: async () => undefined,
       purge: async () => undefined,
+      sessionActive: async () => true,
       ping: async () => undefined,
       close: async () => undefined,
     };

@@ -1,6 +1,7 @@
 // Real-database self-check for deploys and staging drills: `node src/selfcheck.ts` inside the gateway container.
-// Uses the server's own configuration; exercises shared budget windows, event upsert, purge, and least privilege (the
-// gateway's login is gw_rw and cannot run DDL). Prints one JSON line and exits non-zero on failure. Never prints
+// Uses the server's own configuration; exercises shared budget windows, event upsert, purge, least privilege (the
+// gateway's login is gw_rw and cannot run DDL) and the session-revocation view (gw_rw reads gw.active_sessions, never
+// the auth service's own tables). Prints one JSON line and exits non-zero on failure. Never prints
 // configuration values.
 import { randomUUID } from "node:crypto";
 import pg from "pg";
@@ -54,7 +55,24 @@ async function checkLeastPrivilege(db: pg.Client): Promise<void> {
   }
 }
 
-async function run(databaseUrl: string): Promise<void> {
+/**
+ * gw_rw reads login sessions only through the view gw.active_sessions (migration 002) and is refused the auth schema.
+ * On an older database without the view, the check is skipped with a note (the gateway then answers 503 to account tokens).
+ */
+async function checkSessionView(store: Store, db: pg.Client): Promise<string> {
+  const { rows } = await db.query<{ view: string | null }>("SELECT to_regclass('gw.active_sessions')::text AS view");
+  if (!rows[0]?.view) return "session view absent (older schema): revocation check skipped";
+  await db.query("SELECT id, user_id, expires_at FROM gw.active_sessions LIMIT 1");
+  if (await store.sessionActive(`selfcheck-${randomUUID()}`)) throw new Error("an unknown session id was reported active");
+  const code = await db.query("SELECT 1 FROM auth.session LIMIT 1").then(
+    () => "allowed",
+    (error: unknown) => (error as { code?: string }).code,
+  );
+  if (code !== INSUFFICIENT_PRIVILEGE) throw new Error(`SELECT auth.session: expected ${INSUFFICIENT_PRIVILEGE}, got ${code ?? "no code"}`);
+  return "session view readable, auth.session refused";
+}
+
+async function run(databaseUrl: string): Promise<string> {
   const now = Date.now();
   const hour = Math.floor(now / HOUR_MS) * HOUR_MS;
   const key = `selfcheck-${randomUUID()}`; // unique per run: concurrent or crashed runs never mix totals
@@ -73,6 +91,7 @@ async function run(databaseUrl: string): Promise<void> {
     await checkEvents(store, db, key, hour);
     await store.purge(now - 30 * 24 * HOUR_MS);
     await store.ping();
+    return await checkSessionView(store, db);
   } finally {
     await db.query("DELETE FROM gw.budget_windows WHERE name = 'selfcheck' AND key = $1", [key]).catch(() => undefined);
     await db.query("DELETE FROM gw.security_events WHERE kind = 'selfcheck' AND ip_fp = $1", [key]).catch(() => undefined);
@@ -85,8 +104,8 @@ const config = loadConfig();
 if (!config.databaseUrl) result("skipped", "no database configured");
 
 try {
-  await run(config.databaseUrl);
-  result("ok", "gw_rw without DDL, shared budget windows, event upsert, purge");
+  const sessions = await run(config.databaseUrl);
+  result("ok", `gw_rw without DDL, shared budget windows, event upsert, purge; ${sessions}`);
 } catch (error) {
   result("failed", (error as Error).message);
 }

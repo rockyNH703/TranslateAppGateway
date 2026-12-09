@@ -8,6 +8,10 @@
  *   - this process: virtual users (session, then translate in a loop), TTS users and real-time-paced ASR sockets.
  * Reports throughput, gateway overhead (client latency minus the mock's fixed delay, and the gateway's own
  * Server-Timing gw - provider), error and 429 counts, gateway RSS and CPU. Prints no secrets (the key is a dummy).
+ * Accounts mode (legacy sessions off): CONTRACT_TOKEN=<account JWT> plus the gateway's AUTH_JWKS_URL, AUTH_ISSUER,
+ * AUTH_AUDIENCE and DATABASE_URL (session checks read gw.active_sessions). Every virtual user shares that token instead
+ * of calling POST /v1/session; ASR then runs one socket only (one live speech session per user). The token lives
+ * 5 minutes, so keep DURATION_S small. The token is never printed.
  */
 import { fork, type ChildProcess } from "node:child_process";
 import { createServer } from "node:http";
@@ -20,6 +24,7 @@ const TTS_BYTES = 30 * 1024;
 const DURATION_MS = Number(process.env.DURATION_S ?? 10) * 1000;
 const FRAME_BYTES = 3200; // 100 ms of 16 kHz PCM16
 const role = process.argv[2];
+const SHARED_TOKEN = process.env.CONTRACT_TOKEN?.trim() || null;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -120,8 +125,8 @@ async function main(): Promise<void> {
     PORT: String(gwPort),
     OLLALINK_API_KEY: "loadtest-dummy-key",
     GATEWAY_TOKEN_SECRET: crypto.randomUUID() + crypto.randomUUID(),
-    DATABASE_URL: "",
-    DATABASE_URL_FILE: "",
+    // In-memory budgets, except in accounts mode: its session checks need the database with gw.active_sessions.
+    ...(SHARED_TOKEN ? {} : { DATABASE_URL: "", DATABASE_URL_FILE: "" }),
     OLLALINK_API_KEY_FILE: "",
     GATEWAY_TOKEN_SECRET_FILE: "",
     ALLOW_INSECURE_UPSTREAM: "true",
@@ -159,7 +164,11 @@ async function main(): Promise<void> {
   }
   await sleep(300); // catalog warm-up
 
+  if (SHARED_TOKEN && !(process.env.AUTH_JWKS_URL && (process.env.DATABASE_URL || process.env.DATABASE_URL_FILE))) {
+    console.error("warning: CONTRACT_TOKEN needs AUTH_JWKS_URL, AUTH_ISSUER and DATABASE_URL for the gateway; expect 401/503 errors");
+  }
   const session = async () => {
+    if (SHARED_TOKEN) return SHARED_TOKEN;
     const res = await fetch(`${base}/v1/session`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ client_id: crypto.randomUUID(), platform: "web" }) });
     if (res.status !== 201) throw new Error(`session ${res.status}`);
     return ((await res.json()) as { token: string }).token;
@@ -240,7 +249,7 @@ async function main(): Promise<void> {
 
   // ---- ASR: real-time-paced PCM over N sockets
   const asrRows: string[] = [];
-  for (const sockets of [1, 20, 40]) {
+  for (const sockets of SHARED_TOKEN ? [1] : [1, 20, 40]) {
     const readyMs: number[] = [];
     const relayMs: number[] = [];
     let errors = 0;

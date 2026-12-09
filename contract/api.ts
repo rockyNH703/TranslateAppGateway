@@ -3,14 +3,21 @@
  * and the mobile client (F:\TranslateAppAndroidIOS). JSON fields are snake_case, matching the provider.
  * Breaking changes need a new version (/v2) and a HANDOFF.md entry in .claude-coordination.
  *
- * Auth: POST /v1/session -> bearer token (15 min). Send `Authorization: Bearer <token>` on every other route.
+ * Auth: every /v1 route needs `Authorization: Bearer <token>` (GET /v1/languages and /v1/tts/voices included; only
+ * /healthz and /readyz are public). Tokens are the auth service's account JWTs; while the transition switch
+ * LEGACY_SESSIONS is on, POST /v1/session still issues anonymous tokens (15 min), afterwards it answers 410 gone.
+ * An account token is accepted only while its login session (claim sid) is active: after a sign-out or revocation the
+ * gateway answers 401 unauthorized ("Session ended. Sign in again.") within 30 s; sign in again, do not just refresh.
  * WebSocket auth: subprotocols ["verba.v1", "bearer.<token>"] (browsers, React Native), or the first message
  * {type:"auth", token} within 5 s. The server always selects "verba.v1", so clients must offer it.
  */
 
 export type Platform = "web" | "windows" | "macos" | "android" | "ios";
 
-/** POST /v1/session (no auth). client_id: a UUID generated once per install and persisted. */
+/**
+ * POST /v1/session (no auth; legacy, only while LEGACY_SESSIONS is on, else 410 gone). client_id: a UUID generated
+ * once per install and persisted.
+ */
 export interface SessionRequest {
   client_id: string;
   platform: Platform;
@@ -92,6 +99,7 @@ export interface TtsRequest {
 export type ErrorCode =
   | "bad_request"
   | "unsupported_language"
+  /** 401: no, malformed, forged or wrongly signed token, an ended anonymous session, or a signed-out/revoked login session. */
   | "unauthorized"
   | "token_expired"
   | "payload_too_large"
@@ -102,7 +110,10 @@ export type ErrorCode =
   | "not_found"
   /** 410 from POST /v1/session once anonymous sessions are switched off (accounts are required). */
   | "gone"
-  /** 503: the gateway could not load the auth service's signing keys yet; retry after Retry-After. */
+  /**
+   * 503: the gateway cannot verify sign-in right now (signing keys not loaded yet, or the login session cannot be checked
+   * and was not confirmed in the last 5 minutes); retry after Retry-After (5 s). Not a reason to sign out.
+   */
   | "auth_unavailable"
   | "internal_error";
 
@@ -134,8 +145,12 @@ export type AsrServerMessage =
   | { type: "committed" }
   | { type: "error"; code: ErrorCode | "idle_timeout" | "max_duration"; message: string };
 
-/** Close codes: normal/idle/max duration, auth or policy, upstream failure, busy (retry later). */
-export const ASR_CLOSE = { normal: 1000, policy: 1008, upstream: 1011, busy: 1013 } as const;
+/**
+ * Close codes: normal/idle/max duration, auth or policy, upstream failure (also auth_unavailable), busy (retry later),
+ * and sessionEnded: the account's login session was signed out, revoked or expired while the socket was open (checked
+ * every 30 s); sign in again before reconnecting.
+ */
+export const ASR_CLOSE = { normal: 1000, policy: 1008, upstream: 1011, busy: 1013, sessionEnded: 4401 } as const;
 
 /** Limits clients should respect (the gateway enforces them). */
 export const ASR_LIMITS = {

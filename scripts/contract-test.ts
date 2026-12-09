@@ -4,14 +4,17 @@
  * shapes (contract/api.ts), security headers, CORS and the speech WebSocket's auth/origin rules.
  *   BASE_URL=https://<host> ORIGIN=https://<host> npm run test:contract
  * Spends at most 4 provider calls (3 translations, 1 TTS); everything else is rejected before the provider.
+ * Accounts (legacy sessions off): CONTRACT_TOKEN=<account JWT, valid 5 min> is used instead of POST /v1/session, which
+ * must then answer 410 gone. Without CONTRACT_TOKEN the checks use POST /v1/session tokens as before.
  * Prints no secrets: tokens are never logged. Exit code 1 when any check fails.
  */
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { WebSocket } from "ws";
 
 const BASE = (process.env.BASE_URL ?? "http://127.0.0.1:8787").replace(/\/$/, "");
 const ORIGIN = process.env.ORIGIN ?? ""; // an allowed browser origin, e.g. the web app's own (optional)
 const WS_BASE = BASE.replace(/^http/, "ws");
+const TOKEN = process.env.CONTRACT_TOKEN?.trim() || null; // an operator-supplied account JWT (never printed)
 const results: Array<{ name: string; ok: boolean }> = [];
 let sessionLimited = false; // set when POST /v1/session answered 429 (the per-address limit works)
 
@@ -56,6 +59,7 @@ function isError(r: Reply, status: number, code: string): [boolean, string] {
 const isHit = (r: Reply) => /provider;dur=0(?:\.0+)?$/.test(r.headers.get("server-timing") ?? "");
 
 async function session(clientId = randomUUID(), platform = "web"): Promise<string> {
+  if (TOKEN) return TOKEN;
   return (await call("/v1/session", { method: "POST", json: { client_id: clientId, platform } })).data?.token as string;
 }
 
@@ -95,8 +99,71 @@ async function main() {
   check("GET /healthz 200 {status:ok}", health.status === 200 && health.data?.status === "ok", String(health.status));
   check("unknown /v1 route without auth is 401", (await call("/v1/nope")).status === 401);
 
-  // ---- session
+  // ---- session: legacy anonymous sessions, or 410 gone once accounts are mandatory
   const s1 = await call("/v1/session", { method: "POST", json: { client_id: randomUUID(), platform: "web" } });
+  const legacyOff = s1.status === 410;
+  if (legacyOff) check("POST /v1/session is 410 gone (legacy sessions off)", ...isError(s1, 410, "gone"));
+  else await legacySessionChecks(s1);
+  await bypassChecks();
+  if (legacyOff && !TOKEN) {
+    check("CONTRACT_TOKEN is set (legacy sessions are off, so no token can be obtained otherwise)", false);
+    return report();
+  }
+
+  // ---- auth
+  const token = await session();
+  const forgedPayload = Buffer.from(JSON.stringify({ sub: randomUUID(), plt: "web", iat: 1, exp: 4102444800, jti: "x" })).toString("base64url");
+  const [header, , signature] = token.split(".");
+  const authCases: Array<[string, string | undefined]> = [
+    ["no Authorization header", undefined],
+    ["a Basic scheme", "Basic Zm9vOmJhcg=="],
+    ["a garbage token", "Bearer abc.def.ghi"],
+    ["a forged payload (signature mismatch)", `Bearer ${header}.${forgedPayload}.${signature}`],
+    ["an alg:none token", `Bearer ${Buffer.from('{"alg":"none","typ":"JWT"}').toString("base64url")}.${forgedPayload}.`],
+  ];
+  for (const [name, value] of authCases) {
+    const r = await call("/v1/languages", { headers: value ? { authorization: value } : {} });
+    const [ok, detail] = isError(r, 401, "unauthorized");
+    check(`languages rejects ${name} with 401`, ok && (r.headers.get("www-authenticate") ?? "").startsWith("Bearer"), detail);
+  }
+  await authenticatedChecks(token);
+  report();
+}
+
+/** No /v1 route and no speech socket without a valid token: none, garbage, legacy HS256 format, alg:none. */
+async function bypassChecks(): Promise<void> {
+  const now = Math.floor(Date.now() / 1000);
+  const b64 = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const tokens: Array<[string, string | null]> = [
+    ["no token", null],
+    ["a garbage token", "abc.def.ghi"],
+    // The exact header of the gateway's legacy tokens, so it takes the HS256 path, with a random signature.
+    ["an HS256 legacy-format token", `${b64({ alg: "HS256", typ: "JWT" })}.${b64({ sub: randomUUID(), plt: "web", iat: now, exp: now + 900, jti: "x" })}.${randomBytes(32).toString("base64url")}`],
+    ["an alg:none token", `${b64({ alg: "none", typ: "JWT" })}.${b64({ sub: randomUUID(), sid: randomUUID(), iat: now, exp: now + 300 })}.`],
+  ];
+  const routes: Array<[string, string, unknown?]> = [
+    ["GET", "/v1/languages"],
+    ["GET", "/v1/tts/voices?language=es"],
+    ["POST", "/v1/translate", { text: "hi", target: "es" }],
+    ["POST", "/v1/tts", { text: "hi", language: "es" }],
+    ["GET", "/v1/nope"],
+  ];
+  for (const [name, token] of tokens) {
+    const wrong: string[] = [];
+    for (const [method, path, json] of routes) {
+      const r = await call(path, { method, headers: token ? { authorization: `Bearer ${token}` } : {}, ...(json ? { json } : {}) });
+      if (!isError(r, 401, "unauthorized")[0]) wrong.push(`${method} ${path} ${r.status}`);
+    }
+    check(`every /v1 route rejects ${name} with 401`, wrong.length === 0, wrong.join(", "));
+    // A bearer subprotocol is checked at the upgrade (401); without one the socket must authenticate within 5 s (1008).
+    const ws = await speech({ protocols: token ? ["verba.v1", `bearer.${token}`] : ["verba.v1"], waitMs: 7_000 });
+    const refused = token ? ws.status === 401 : ws.closeCode === 1008 && ws.messages.some((m) => m.code === "unauthorized");
+    check(`ASR socket rejects ${name}`, refused, String(ws.status ?? ws.closeCode));
+  }
+}
+
+/** POST /v1/session issuing and validation (only while legacy sessions are on). */
+async function legacySessionChecks(s1: Reply): Promise<void> {
   check(
     "POST /v1/session 201 with token, Bearer, expires_in, expires_at",
     s1.status === 201 && typeof s1.data?.token === "string" && s1.data?.token_type === "Bearer" && s1.data?.expires_in > 0 && !Number.isNaN(Date.parse(s1.data?.expires_at)),
@@ -125,24 +192,10 @@ async function main() {
   }
   const big = await call("/v1/session", { method: "POST", json: { client_id: randomUUID(), platform: "web", pad: "x".repeat(5000) } });
   check("session body over 4 KB is 413", big.status === 413, `${big.status} ${big.data?.error?.code ?? ""}`);
+}
 
-  // ---- auth
-  const token = await session();
-  const forgedPayload = Buffer.from(JSON.stringify({ sub: randomUUID(), plt: "web", iat: 1, exp: 4102444800, jti: "x" })).toString("base64url");
-  const [header, , signature] = token.split(".");
-  const authCases: Array<[string, string | undefined]> = [
-    ["no Authorization header", undefined],
-    ["a Basic scheme", "Basic Zm9vOmJhcg=="],
-    ["a garbage token", "Bearer abc.def.ghi"],
-    ["a forged payload (signature mismatch)", `Bearer ${header}.${forgedPayload}.${signature}`],
-    ["an alg:none token", `Bearer ${Buffer.from('{"alg":"none","typ":"JWT"}').toString("base64url")}.${forgedPayload}.`],
-  ];
-  for (const [name, value] of authCases) {
-    const r = await call("/v1/languages", { headers: value ? { authorization: value } : {} });
-    const [ok, detail] = isError(r, 401, "unauthorized");
-    check(`languages rejects ${name} with 401`, ok && (r.headers.get("www-authenticate") ?? "").startsWith("Bearer"), detail);
-  }
-
+/** Every route with a valid token: contract shapes, validation, a few real provider calls, CORS and speech. */
+async function authenticatedChecks(token: string): Promise<void> {
   // ---- languages and voices
   const auth = { authorization: `Bearer ${token}` };
   const langs = await call("/v1/languages", { headers: auth });
@@ -254,6 +307,9 @@ async function main() {
   const wrongPath = await speech({ path: "/v1/asr/other" });
   check("a WebSocket upgrade on another path is refused", wrongPath.status !== undefined && wrongPath.status !== 101, String(wrongPath.status ?? wrongPath.closeCode));
 
+}
+
+function report(): void {
   console.log(`info: session rate limit ${sessionLimited ? "was hit and honoured (429 + Retry-After)" : "was not reached"}`);
   const failed = results.filter((r) => !r.ok);
   console.log(`\n${results.length - failed.length}/${results.length} passed against ${BASE}`);

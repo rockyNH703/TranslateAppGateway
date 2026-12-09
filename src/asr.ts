@@ -10,6 +10,7 @@ import { isIP } from "node:net";
 import type { Config } from "./config.ts";
 import { clientIp, fingerprint } from "./http.ts";
 import type { RateLimiter } from "./rateLimit.ts";
+import type { SessionCheck } from "./sessions.ts";
 import type { Logger } from "./upstream.ts";
 
 export type OpenUpstream = (url: string, key: string) => WebSocket;
@@ -23,6 +24,8 @@ interface Deps {
   audit?: (reason: string, ipFingerprint: string) => void;
   log: Logger;
   authenticate: Authenticate;
+  /** Re-checks an account token's login session while its speech session is open. */
+  checkSession: SessionCheck;
   openUpstream?: OpenUpstream;
 }
 
@@ -47,7 +50,7 @@ function reject(socket: Duplex, status: number, reason: string): void {
 }
 
 /** Realtime speech-to-text: authenticates the client, then relays PCM16 audio to OllaLink and normalised events back. */
-export function createAsrRelay({ config, catalog, connectsPerClient, connectsPerIp, log: baseLog, authenticate, audit, openUpstream = defaultOpenUpstream }: Deps) {
+export function createAsrRelay({ config, catalog, connectsPerClient, connectsPerIp, log: baseLog, authenticate, checkSession, audit, openUpstream = defaultOpenUpstream }: Deps) {
   const log = baseLog;
   const wss = new WebSocketServer({
     noServer: true,
@@ -114,6 +117,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
     const startedAt = Date.now();
     const pending: string[] = [];
     let counted = false;
+    let sessionTimer: ReturnType<typeof setInterval> | null = null;
 
     const authTimer = setTimeout(() => {
       if (!claims) fail(ASR_CLOSE.policy, { type: "error", code: "unauthorized", message: "Authenticate within 5 seconds." }, "auth_required");
@@ -304,11 +308,32 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
       windowStartedAt = lastAudioAt;
       windowBytes = 0;
       log("info", "asr session start", { kind: token.kind, platform: token.plt, active });
+      if (token.sid) watchSession(token.sid);
       // The provider handshake (TLS + WebSocket + session.created) and the language lookup run in parallel.
       languagePending = true;
       openProvider();
       void setLanguage(requestedLanguage);
       pool?.refill(); // replaces a taken socket, or trims the pool so active + pooled stays within the cap
+    };
+
+    /** A signed-out or revoked login session ends the speech session too: the provider stops, the client gets 4401. */
+    const watchSession = (sid: string) => {
+      let checking = false;
+      sessionTimer = setInterval(() => {
+        if (checking) return;
+        checking = true;
+        checkSession(sid, true)
+          .catch((error: unknown) => {
+            if (client.readyState !== client.OPEN) return;
+            if (error instanceof HttpError && error.status === 401) {
+              fail(ASR_CLOSE.sessionEnded, { type: "error", code: "unauthorized", message: "Session ended. Sign in again." }, "session_ended");
+            } else {
+              fail(ASR_CLOSE.upstream, { type: "error", code: "auth_unavailable", message: "Sign-in is temporarily unavailable." }, "auth_unavailable");
+            }
+            if (upstream && upstream.readyState <= WebSocket.OPEN) upstream.close(1000);
+          })
+          .finally(() => (checking = false));
+      }, config.limits.asrSessionRecheckMs);
     };
 
     const onMessage = (data: RawData, isBinary: boolean) => {
@@ -347,9 +372,13 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
               authPending = false;
               if (client.readyState === client.OPEN && !claims) authorise(principal);
             },
-            () => {
+            (error: unknown) => {
               authPending = false;
-              fail(ASR_CLOSE.policy, { type: "error", code: "unauthorized", message: "Invalid or expired session token." }, "unauthorized");
+              if (error instanceof HttpError && error.status === 503) {
+                fail(ASR_CLOSE.upstream, { type: "error", code: "auth_unavailable", message: "Sign-in is temporarily unavailable." }, "auth_unavailable");
+              } else {
+                fail(ASR_CLOSE.policy, { type: "error", code: "unauthorized", message: "Invalid or expired session token." }, "unauthorized");
+              }
             },
           ).catch((error: unknown) => {
             // A throw while starting the session must end this session only, never the process.
@@ -385,6 +414,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
     client.on("close", () => {
       clearTimeout(authTimer);
       clearInterval(watchdog);
+      if (sessionTimer) clearInterval(sessionTimer);
       const left = (perIp.get(ip) ?? 1) - 1;
       if (left > 0) perIp.set(ip, left);
       else perIp.delete(ip);

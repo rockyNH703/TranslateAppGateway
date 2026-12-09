@@ -353,7 +353,9 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
     if (requestedVoice && !language.tts.voices.includes(requestedVoice)) {
       throw badRequest(`Voice "${requestedVoice}" does not speak ${language.name}. GET /v1/tts/voices?language=${language.code} lists the voices.`);
     }
-    const voice = requestedVoice ?? language.tts.default_voice ?? "design";
+    // The design voice only when the provider still lists it for this language (it was withdrawn on 2026-12-09).
+    const voice = requestedVoice ?? language.tts.default_voice ?? (language.tts.voices.includes("design") ? "design" : null);
+    if (!voice) throw new HttpError(400, "unsupported_language", "Text-to-speech does not support this language.");
     const design = voice === "design";
     const upstreamBody = { input, voice, ...(design ? { instructions: instructions ?? DESIGN_INSTRUCTIONS } : {}) };
     const contentType = format === "wav" ? "audio/wav" : "audio/mpeg";

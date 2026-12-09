@@ -77,7 +77,9 @@ export interface VoicesResponse {
 /**
  * POST /v1/tts -> complete audio body (audio/mpeg for mp3, audio/wav for wav), header X-Voice = voice used.
  * Voice routing: the requested voice (must speak the language), else the language's default voice, else
- * "design" (VoxCPM2) with neutral instructions. The design voice can take ~35 s on a cold start.
+ * "design" (VoxCPM2) with neutral instructions when the provider lists it for the language (~35 s cold start).
+ * The provider withdrew "design" on 2026-12-09: languages with no voice (zh, ar, ru, ko, it, nl, vi) have `tts: null`
+ * in GET /v1/languages and POST /v1/tts answers 400 unsupported_language for them. Check `tts` before offering Listen.
  */
 export interface TtsRequest {
   text: string;

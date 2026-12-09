@@ -427,3 +427,22 @@ describe("audit 2026-12-09: same source and target language", () => {
     expect(calls.length).toBe(before);
   });
 });
+
+describe("audit 2026-12-09: oversized bodies", () => {
+  it("answers 413 to an oversized body and keeps serving (no crash when the socket is already gone)", async () => {
+    const rejections: unknown[] = [];
+    const onRejection = (error: unknown) => rejections.push(error);
+    process.on("unhandledRejection", onRejection);
+    try {
+      for (const path of ["/v1/session", "/v1/session"]) {
+        const res = await fetch(`${base}${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ client_id: "x", pad: "x".repeat(200_000) }) }).catch(() => null);
+        if (res) expect(res.status).toBe(413);
+      }
+      await new Promise((r) => setTimeout(r, 300));
+      expect((await fetch(`${base}/healthz`)).status).toBe(200);
+      expect(rejections).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onRejection);
+    }
+  });
+});

@@ -19,7 +19,7 @@ const fakeFetch: typeof fetch = async (input, init = {}) => {
   if (url === "http://ai.test/v1/languages") return json({ data: [{ code: "en", name: "English" }, { code: "es", name: "Spanish" }, { code: "pt", name: "Portuguese (Brazilian)" }] });
   if (url === "http://asr.test/v1/languages") return json({ data: [{ code: "en", name: "English", locale: "en-US", auto_detect: true }] });
   if (url === "http://tts.test/v1/languages")
-    return json({ data: [{ code: "es", name: "Spanish", default_voice: "noa", voices: ["noa", "design"] }, { code: "ar", name: "Arabic", default_voice: null, voices: ["design"] }] });
+    return json({ data: [{ code: "es", name: "Spanish", default_voice: "noa", voices: ["noa", "design"] }, { code: "ar", name: "Arabic", default_voice: null, voices: ["design"] }, { code: "ru", name: "Russian", default_voice: null, voices: [] }] });
   if (url === "http://tts.test/voices") return json({ voices: [{ id: "noa", name: "Noa", gender: "female", languages: ["es"], default_for: ["es"], engine: "fixed", instructions: false }] });
   if (url === "http://ai.test/v1/translate") return translateReply(JSON.parse(String(init.body)) as Record<string, unknown>);
   if (url === "http://tts.test/v1/audio/speech") return new Response(new Uint8Array([1, 2, 3]), { headers: { "Content-Type": "audio/mpeg" } });
@@ -138,6 +138,16 @@ describe("gateway HTTP API", () => {
     expect(JSON.parse(String(calls.at(-1)?.init.body))).toMatchObject({ voice: "design", instructions: expect.any(String) });
     const wrong = await api("/v1/tts", { method: "POST", body: JSON.stringify({ text: "Hola", language: "es", voice: "delia" }) });
     expect(wrong.status).toBe(400);
+  });
+
+  it("does not offer text-to-speech for a language without any voice (audit 2026-12-09)", async () => {
+    const languages = (await (await api("/v1/languages")).json()) as { data: Array<{ code: string; tts: unknown }> };
+    expect(languages.data.find((l) => l.code === "ru")?.tts).toBeNull();
+    calls.length = 0;
+    const ru = await api("/v1/tts", { method: "POST", body: JSON.stringify({ text: "Привет", language: "ru" }) });
+    expect(ru.status).toBe(400);
+    expect(((await ru.json()) as { error: { code: string } }).error.code).toBe("unsupported_language");
+    expect(calls.some((c) => c.url.includes("/v1/audio/speech"))).toBe(false);
   });
 
   it("answers CORS preflight only for allowed origins", async () => {

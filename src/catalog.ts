@@ -58,8 +58,14 @@ export function createCatalog(config: Config, upstream: Upstream): Catalog {
       const code = str(row.code);
       if (!code) continue;
       const voices = Array.isArray(row.voices) ? row.voices.filter(isVoiceId) : [];
-      const fallback = str(row.default_voice);
-      entry(code, str(row.name) ?? code).tts = { default_voice: isVoiceId(fallback) ? fallback : null, voices };
+      const fallback = isVoiceId(row.default_voice) ? row.default_voice : null;
+      // No voice at all (zh, ar, ru, ko, it, nl, vi since the provider withdrew its "design" voice, 2026-12-09): the
+      // language has no text-to-speech, so clients must not offer it.
+      if (voices.length === 0 && !fallback) {
+        entry(code, str(row.name) ?? code);
+        continue;
+      }
+      entry(code, str(row.name) ?? code).tts = { default_voice: fallback, voices };
     }
     return [...byCode.values()];
   }

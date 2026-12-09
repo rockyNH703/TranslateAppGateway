@@ -23,6 +23,8 @@ export function sendError(res: ServerResponse, error: unknown): number {
     return known.status;
   }
   const headers: Record<string, string> = known.retryAfter ? { "Retry-After": String(known.retryAfter) } : {};
+  // The rest of an oversized body is never read: close the connection so the client is not left uploading into a stall.
+  if (known.status === 413) headers.Connection = "close";
   if (known.status === 401) headers["WWW-Authenticate"] = `Bearer error="${known.code === "token_expired" ? "invalid_token" : "invalid_request"}"`;
   sendJson(res, known.status, errorBody(known.code, known.message, known.retryAfter), headers);
   return known.status;
@@ -81,7 +83,8 @@ export function clientIp(req: IncomingMessage, hops: number): string {
     const entry = chain.length >= hops ? withoutPort(chain[chain.length - hops]) : "";
     if (isIP(entry)) return addressKey(entry);
   }
-  return addressKey(req.socket.remoteAddress ?? "unknown");
+  // The socket is null once a request has been cut (e.g. after an early 413): reading it then crashed the process.
+  return addressKey(req.socket?.remoteAddress ?? "unknown");
 }
 
 /** Some proxies record the client's port too: "203.0.113.9:5678" or "[2001:db8::1]:443". */

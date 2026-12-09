@@ -51,7 +51,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
   const perIp = new Map<string, number>(); // open sockets, authenticated or not
   let active = 0;
   const tag = (ip: string) => fingerprint(config.tokenSecret, ip);
-  // Fills after the first session (not at startup), so an app that never serves speech opens no provider socket.
+  // Filled by warm() (the server calls it once listening; tests do not), then after every session.
   const pool =
     config.limits.asrWarmPool > 0
       ? createAsrPool({
@@ -111,7 +111,8 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
       const now = Date.now();
       if (claims && now - lastAudioAt > config.limits.asrIdleSeconds * 1000) {
         fail(ASR_CLOSE.normal, { type: "error", code: "idle_timeout", message: "No audio for a while; the session was closed." }, "idle");
-      } else if (claims && upstream && !upstreamReady && now - providerOpenedAt > UPSTREAM_CONNECT_TIMEOUT_MS) {
+      } else if (claims && upstream && !readySent && now - providerOpenedAt > UPSTREAM_CONNECT_TIMEOUT_MS) {
+        // Until `ready`: also covers a pooled socket that went dead silently (it looks open and past session.created).
         fail(ASR_CLOSE.upstream, { type: "error", code: "upstream_unavailable", message: "The speech service did not answer." }, "upstream_timeout");
       } else if (now - startedAt > config.limits.asrMaxSeconds * 1000) {
         fail(ASR_CLOSE.normal, { type: "error", code: "max_duration", message: "Maximum session length reached." }, "max_duration");

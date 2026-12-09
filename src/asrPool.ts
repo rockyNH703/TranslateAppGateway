@@ -1,6 +1,8 @@
 import type { Logger } from "./upstream.ts";
 
 const FIRST_BACKOFF_MS = 1_000;
+const MIN_IDLE_MS = 5_000; // never retire pooled sockets sooner than this, whatever the provider does
+const IDLE_MARGIN_MS = 5_000; // retire this long before the provider's observed idle close
 const MAX_BACKOFF_MS = 60_000;
 const CONNECT_TIMEOUT_MS = 10_000;
 
@@ -30,6 +32,7 @@ interface Entry {
 export function createAsrPool({ size, maxIdleMs, maxSessions, activeSessions, open, log }: Options) {
   const held = new Set<Entry>(); // connecting and ready: both hold a provider place
   let failures = 0;
+  let idleMs = maxIdleMs; // lowered when the provider is seen closing idle sessions sooner
   let backoff: ReturnType<typeof setTimeout> | null = null;
   let closed = false;
 
@@ -91,11 +94,25 @@ export function createAsrPool({ size, maxIdleMs, maxSessions, activeSessions, op
         retire(entry);
         failures = 0; // it stayed healthy for its whole idle age
         refill();
-      }, maxIdleMs);
+      }, idleMs);
       entry.timer.unref();
     };
-    socket.onclose = (event) =>
-      failed(entry, entry.ready ? "closed_while_pooled" : "closed_before_ready", { code: event.code, age_ms: Date.now() - entry.openedAt });
+    socket.onclose = (event) => {
+      const age = Date.now() - entry.openedAt;
+      if (entry.ready && held.has(entry) && age >= MIN_IDLE_MS + IDLE_MARGIN_MS) {
+        // The provider closes idle sessions sooner than we assumed: not a failure. Retire pooled sockets earlier from now
+        // on (never below MIN_IDLE_MS) and replace this one at once, so the pool stays warm instead of backing off.
+        retire(entry);
+        const learned = Math.max(MIN_IDLE_MS, age - IDLE_MARGIN_MS);
+        if (learned < idleMs) {
+          idleMs = learned;
+          log("info", "asr warm pool idle age lowered", { code: event.code, age_ms: age, idle_ms: idleMs });
+        }
+        return refill();
+      }
+      // Closed before session.created, or right after it: a real failure, so back off.
+      failed(entry, entry.ready ? "closed_while_pooled" : "closed_before_ready", { code: event.code, age_ms: age });
+    };
   };
 
   /** Trims the pool to the session cap, then (unless backing off) tops it up. Safe to call at any time. */

@@ -58,9 +58,10 @@ async function mapFailure(response: Response, log: Logger, url: string): Promise
 /**
  * Provider calls over connections kept open between requests. The provider is ~155 ms away and keeps idle connections
  * for at least 65 s (measured 2026-12-08), but Node's built-in fetch drops them after 4 s, so a user who pauses longer
- * than that paid a fresh TCP + TLS handshake (+~330 ms) on the next call. 60 s stays inside the provider's window.
+ * than that paid a fresh TCP + TLS handshake (+~330 ms) on the next call. 30 s keeps a wide margin under the provider's
+ * window, so a reused connection is never one the provider is about to close (a POST on it would fail, not retry).
  */
-const providerAgent = new Agent({ keepAliveTimeout: 60_000, keepAliveMaxTimeout: 60_000, connect: { timeout: 10_000 } });
+const providerAgent = new Agent({ keepAliveTimeout: 30_000, keepAliveMaxTimeout: 30_000, connect: { timeout: 10_000 } });
 const keepAliveFetch = ((url: string, init?: RequestInit) =>
   undiciFetch(url, { ...(init as UndiciRequestInit), dispatcher: providerAgent })) as unknown as typeof fetch;
 

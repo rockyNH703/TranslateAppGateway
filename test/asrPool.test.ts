@@ -118,6 +118,25 @@ describe("ASR warm pool", () => {
     }
   });
 
+  it("learns a shorter provider idle limit instead of backing off", async () => {
+    const { app, logs, url } = await start({});
+    try {
+      const c = connect(url);
+      await c.ready();
+      await c.end();
+      await until(() => openConns() === 1);
+      const pooled = conns.findLast((x) => x.open)!;
+      await sleep(10_500); // older than the 5 s floor plus the 5 s margin
+      const before = conns.length;
+      pooled.socket.close(1000); // the provider ends an idle session
+      await until(() => conns.length === before + 1, 500); // replaced at once, no backoff step
+      expect(logs.some((l) => l.message === "asr warm pool refill failed")).toBe(false);
+      expect(logs.find((l) => l.message === "asr warm pool idle age lowered")?.fields.idle_ms).toBeGreaterThanOrEqual(5000);
+    } finally {
+      await app.close();
+    }
+  }, 20_000);
+
   it("retires a pooled socket at its max idle age and opens a fresh one", async () => {
     const { app, logs, url } = await start({ ASR_WARM_POOL_MAX_IDLE_SECONDS: "1" });
     try {

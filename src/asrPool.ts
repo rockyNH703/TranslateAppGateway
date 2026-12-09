@@ -1,3 +1,4 @@
+import { errorTag } from "./errors.ts";
 import type { Logger } from "./upstream.ts";
 
 const FIRST_BACKOFF_MS = 1_000;
@@ -71,7 +72,7 @@ export function createAsrPool({ size, maxIdleMs, maxSessions, activeSessions, op
     try {
       socket = open();
     } catch (error) {
-      return failed(null, "connect_failed", { error: (error as Error).message });
+      return failed(null, "connect_failed", { error: errorTag(error) });
     }
     const entry: Entry = { socket, ready: false, openedAt: Date.now() };
     held.add(entry);

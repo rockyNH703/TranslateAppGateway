@@ -1,4 +1,5 @@
 import pg from "pg";
+import { errorTag } from "./errors.ts";
 import type { Logger } from "./upstream.ts";
 
 /** One persisted spend window: a global budget (key "") or one fingerprinted key's share, with its total. */
@@ -56,7 +57,7 @@ export async function createPgStore(connectionString: string, log: Logger): Prom
     application_name: "translateapp-gateway",
   });
   // Without a listener, an idle client's error (database restart, network blip) would crash the process.
-  pool.on("error", (error) => log("warn", "database connection error", { error: error.message }));
+  pool.on("error", (error) => log("warn", "database connection error", { error: errorTag(error) }));
 
   try {
     const { rows } = await pool.query<{ version: number | null }>("SELECT max(version) AS version FROM gw.schema_migrations");

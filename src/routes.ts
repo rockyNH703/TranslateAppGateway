@@ -4,7 +4,7 @@ import { type Authenticate, bearerToken, PLATFORMS, type Principal, signToken } 
 import { cacheKey, SingleFlight } from "./cache.ts";
 import { type Catalog, normalizeCode } from "./catalog.ts";
 import type { Config } from "./config.ts";
-import { badRequest, errorBody, errorTag, HttpError } from "./errors.ts";
+import { badRequest, errorBody, errorTag, HttpError, providerAnswered } from "./errors.ts";
 import { once } from "node:events";
 import { clientIp, fingerprint, readJson, sendJson } from "./http.ts";
 import { alignedStart, type Budget, type KeyedBudget, type RateLimiter } from "./rateLimit.ts";
@@ -170,9 +170,9 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, aut
     global.spend(amount, now);
     const windowStart = alignedStart(now);
     return (error: unknown) => {
-      // The provider refused or was unreachable: nothing was served. A timeout or a client abort may have cost provider
-      // work, so it stays charged.
-      if (!(error instanceof HttpError) || error.status === 504) return;
+      // The provider refused or was unreachable: nothing was served. A timeout, a client abort or a 2xx answer with an
+      // unusable body may have cost provider work, so those stay charged.
+      if (!(error instanceof HttpError) || error.status === 504 || "providerAnswered" in error) return;
       perClient.refund(clientKey, amount, windowStart);
       perIp.refund(ipKey, amount, windowStart);
       global.refund(amount, windowStart);
@@ -223,7 +223,7 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, aut
   /** One provider call for a JSON translation. The result goes to the caller only; it is never kept. */
   async function fetchTranslation(body: object, context: ResultContext, signal: AbortSignal): Promise<TranslateResponse> {
     const data = (await upstream.json(`${config.upstream.ai}/v1/translate`, { body, signal })) as Record<string, unknown>;
-    if (typeof data.translation !== "string") throw new HttpError(502, "upstream_unavailable", "The AI service sent an unexpected answer.");
+    if (typeof data.translation !== "string") throw providerAnswered(new HttpError(502, "upstream_unavailable", "The AI service sent an unexpected answer."));
     return Object.freeze(translateResult(data, data.translation, context));
   }
 
@@ -387,9 +387,7 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, aut
     if (providerType && !/^(audio\/|application\/octet-stream)/i.test(providerType)) {
       log("warn", "provider sent non-audio speech", { content_type: providerType.slice(0, 40) });
       await response.body?.cancel();
-      const error = new HttpError(502, "upstream_unavailable", "The speech service sent an unexpected answer.");
-      refund(error);
-      throw error;
+      throw providerAnswered(new HttpError(502, "upstream_unavailable", "The speech service sent an unexpected answer."));
     }
     res.writeHead(200, audioHeaders(response.headers.get("content-length")));
     // Each chunk goes to the client as it arrives; nothing is buffered or kept after the response.

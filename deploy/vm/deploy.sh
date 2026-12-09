@@ -76,8 +76,8 @@ check_backup_window
 log "starting release $RELEASE (previous: ${PREVIOUS:-none})"
 # Schema first, as the owner: the new gateway runs no DDL and refuses an older schema.
 { tcompose up -d postgres && wait_postgres; } || fail_back "postgres not ready"
+MIGRATED=1 # set first: a failure after the schema moved must still restart the old gateway (it recreates its tables)
 migrate_db "$REL_DIR" || fail_back "database migration failed"
-MIGRATED=1
 tcompose up -d --remove-orphans || fail_back "compose up failed"
 wait_healthy || fail_back "not healthy"
 # Real-database check inside the new gateway: shared budget windows, events, purge, and that it runs as gw_rw without DDL.

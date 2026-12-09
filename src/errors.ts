@@ -20,6 +20,11 @@ export function errorBody(code: ErrorCode, message: string, retryAfter?: number)
 
 export const badRequest = (message: string) => new HttpError(400, "bad_request", message);
 
+/** Marks a failure that came after the provider answered 2xx (unreadable or unexpected body): its work is not refunded. */
+export function providerAnswered(error: HttpError): HttpError {
+  return Object.assign(error, { providerAnswered: true });
+}
+
 /**
  * A log-safe description of a caught error: its name and system code only. Messages are never logged because a library
  * or provider message can quote request content (JSON parse errors quote their input, provider errors echo text).

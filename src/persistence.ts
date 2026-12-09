@@ -1,5 +1,6 @@
 import type { Budget, KeyedBudget, SettleResult } from "./rateLimit.ts";
 import type { BudgetDeltaRow, EventRow, Store } from "./store.ts";
+import { errorTag } from "./errors.ts";
 import type { Logger } from "./upstream.ts";
 
 const FLUSH_MS = 5_000;
@@ -97,7 +98,7 @@ ${row.key}`);
     } catch (error) {
       if (!settled) for (const row of taken) row.settle("retry"); // written again with the next flush
       for (const event of events) addEvent(event);
-      if (healthy) log("warn", "database unavailable; budgets kept in memory", { error: (error as Error).message });
+      if (healthy) log("warn", "database unavailable; budgets kept in memory", { error: errorTag(error) });
       healthy = false;
       return;
     }
@@ -107,7 +108,7 @@ ${row.key}`);
         await store.purge(now() - EVENT_RETENTION_MS);
         lastPurge = now();
       } catch (error) {
-        log("warn", "security event retention purge failed", { error: (error as Error).message });
+        log("warn", "security event retention purge failed", { error: errorTag(error) });
       }
     }
   }
@@ -131,7 +132,7 @@ ${row.key}`);
         else budgets.perIp[row.name]?.restore(row.key, row.windowStart, row.used, now());
       }
     } catch (error) {
-      log("warn", "could not restore budgets; starting with full budgets", { error: (error as Error).message });
+      log("warn", "could not restore budgets; starting with full budgets", { error: errorTag(error) });
     }
   }
 

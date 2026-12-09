@@ -8,7 +8,7 @@ try {
   config = loadConfig();
 } catch (error) {
   // Configuration messages never include secret values.
-  jsonLogger("error", "invalid configuration", { error: (error as Error).message });
+  jsonLogger("error", "invalid configuration", { error: (error as Error).message }); // config messages never quote values
   process.exit(1);
 }
 
@@ -29,7 +29,7 @@ async function connectStore(url: string, attempts: number): Promise<Store | null
       return await createPgStore(url, jsonLogger);
     } catch (error) {
       if (attempt === attempts) {
-        jsonLogger("error", "database unreachable; serving with in-memory budgets", { error: (error as Error).message });
+        jsonLogger("error", "database unreachable; serving with in-memory budgets", { error: (error as Error).message }); // startup only: no request is being served
         return null;
       }
       await sleep(2_000);

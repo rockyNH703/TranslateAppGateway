@@ -351,7 +351,11 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
               authPending = false;
               fail(ASR_CLOSE.policy, { type: "error", code: "unauthorized", message: "Invalid or expired session token." }, "unauthorized");
             },
-          );
+          ).catch((error: unknown) => {
+            // A throw while starting the session must end this session only, never the process.
+            log("error", "asr session start failed", { error: errorTag(error), ip: tag(ip) });
+            fail(ASR_CLOSE.upstream, { type: "error", code: "upstream_unavailable", message: "Something went wrong." }, "internal_error");
+          });
           return;
         case "audio":
           if (typeof message.audio === "string" && message.audio.length > 0 && message.audio.length % 4 === 0 && message.audio.length <= Math.ceil(ASR_LIMITS.maxFrameBytes / 3) * 4 && BASE64.test(message.audio)) forwardAudio(message.audio, Math.floor((message.audio.length * 3) / 4));
@@ -439,11 +443,17 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
         accept(null);
         return true;
       }
-      authenticate(bearer).then(accept, (error: unknown) => {
-        if (socket.destroyed) return;
-        if (error instanceof HttpError && error.status === 503) refuse(503, "Service Unavailable", "auth_unavailable");
-        else refuse(401, "Unauthorized", "token");
-      });
+      authenticate(bearer)
+        .then(accept, (error: unknown) => {
+          if (socket.destroyed) return;
+          if (error instanceof HttpError && error.status === 503) refuse(503, "Service Unavailable", "auth_unavailable");
+          else refuse(401, "Unauthorized", "token");
+        })
+        .catch((error: unknown) => {
+          // Outside the upgrade listener's try/catch now: contain it to this socket.
+          log("warn", "bad upgrade request", { error: errorTag(error), ip: tag(ip) });
+          socket.destroy();
+        });
       return true;
     },
     close(): void {

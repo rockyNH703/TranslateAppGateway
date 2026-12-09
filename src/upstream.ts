@@ -1,5 +1,5 @@
 import { Agent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from "undici";
-import { errorTag, HttpError } from "./errors.ts";
+import { errorTag, HttpError, providerAnswered } from "./errors.ts";
 
 export interface UpstreamRequest {
   method?: "GET" | "POST";
@@ -101,7 +101,7 @@ export function createUpstream(key: string, log: Logger, fetchImpl: typeof fetch
       try {
         return (await response.json()) as unknown;
       } catch {
-        throw new HttpError(502, "upstream_unavailable", "The AI service sent an unreadable answer.");
+        throw providerAnswered(new HttpError(502, "upstream_unavailable", "The AI service sent an unreadable answer."));
       }
     },
   };

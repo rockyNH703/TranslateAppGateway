@@ -1,5 +1,5 @@
 import { Agent, fetch as undiciFetch, type RequestInit as UndiciRequestInit } from "undici";
-import { HttpError } from "./errors.ts";
+import { errorTag, HttpError } from "./errors.ts";
 
 export interface UpstreamRequest {
   method?: "GET" | "POST";
@@ -87,7 +87,7 @@ export function createUpstream(key: string, log: Logger, fetchImpl: typeof fetch
     } catch (error) {
       if (timeout.aborted) throw new HttpError(504, "upstream_timeout", "The AI service took too long to answer.");
       if (request.signal?.aborted) throw error;
-      log("warn", "provider unreachable", { url: new URL(url).host, error: (error as Error).message });
+      log("warn", "provider unreachable", { url: new URL(url).host, error: errorTag(error) });
       throw new HttpError(502, "upstream_unavailable", "The AI service is unreachable. Try again shortly.");
     }
     if (!response.ok) throw await mapFailure(response, log, url);

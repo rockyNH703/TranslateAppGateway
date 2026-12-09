@@ -181,7 +181,7 @@ async function main() {
   check("translate body over the size limit is 413", huge.status === 413, String(huge.status));
   check("PUT /v1/translate is 404 not_found", isError(await call("/v1/translate", { method: "PUT", headers: auth }), 404, "not_found")[0]);
 
-  // ---- translate: real provider calls (JSON, then the same text as SSE = cache hit, then another client = miss)
+  // ---- translate: real provider calls (JSON, then the same text as SSE, then another client); nothing is cached
   const phrase = `Good morning, the meeting is at 10:30 on 5 March. Ref ${randomUUID().slice(0, 8)}.`;
   const t1 = await tr({ text: phrase, source: "en", target: "es" });
   check(
@@ -198,9 +198,10 @@ async function main() {
     t2.status === 200 && (t2.headers.get("content-type") ?? "").startsWith("text/event-stream") && events.at(-1)?.done === true && events.at(-1)?.translation === t1.data?.translation,
     `${t2.status} ${events.length} events`,
   );
-  check("an identical repeat is a cache hit (provider;dur=0)", isHit(t2), t2.headers.get("server-timing") ?? "none");
+  check("an identical repeat is a fresh provider call (no content cache)", t2.status === 200 && !isHit(t2), t2.headers.get("server-timing") ?? "none");
   const other = await call("/v1/translate", { method: "POST", json: { text: phrase, source: "en", target: "es" }, headers: { authorization: `Bearer ${await session()}` } });
-  check("another client never gets the first client's cache entry", other.status === 200 && !isHit(other), other.headers.get("server-timing") ?? String(other.status));
+  check("another client's identical text is a provider call too", other.status === 200 && !isHit(other), other.headers.get("server-timing") ?? String(other.status));
+  check("every answer carries an X-Request-Id", [t1, t2, other].every((r) => /^[A-Za-z0-9._:-]{8,128}$/.test(r.headers.get("x-request-id") ?? "")), t1.headers.get("x-request-id") ?? "none");
 
   // ---- tts: validation, then one real call
   const tts = (json: unknown) => call("/v1/tts", { method: "POST", json, headers: auth });

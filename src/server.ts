@@ -1,5 +1,6 @@
 import { createApp, jsonLogger } from "./app.ts";
 import { loadConfig } from "./config.ts";
+import { errorTag } from "./errors.ts";
 import { createPgStore, type Store } from "./store.ts";
 
 let config;
@@ -14,7 +15,7 @@ try {
 // Last resort: record why the process died (no secrets in messages), then exit so the supervisor restarts it.
 for (const event of ["uncaughtException", "unhandledRejection"] as const) {
   process.on(event, (error) => {
-    jsonLogger("error", "fatal", { event, error: (error as Error)?.message ?? String(error) });
+    jsonLogger("error", "fatal", { event, error: errorTag(error) }); // never the message: it can quote request content
     process.exit(1);
   });
 }

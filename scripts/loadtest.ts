@@ -233,10 +233,7 @@ async function main(): Promise<void> {
   for (const vus of [1, 10, 50, 100, 200]) {
     await scenario("translate (miss)", vus, TRANSLATE_DELAY_MS, (token, vu, i) => translate(token, `Where is the station, please? ${run} ${vus} ${vu} ${i}`));
   }
-  const warmToken = await session();
-  await Promise.all(Array.from({ length: 20 }, (_, i) => translate(warmToken, `Good morning ${run} ${i}`).then((r) => r.arrayBuffer())));
-  // The cache is per client: hits need the client that warmed it (each virtual user's own session would always miss).
-  await scenario("translate (cache hit)", 100, 0, (_token, vu, i) => translate(warmToken, `Good morning ${run} ${(vu + i) % 20}`));
+  // No cache-hit row since 2026-12-09: the gateway keeps no translation or speech content (owner rule).
   await scenario("tts (miss, 30 KB)", 50, TTS_DELAY_MS, (token, vu, i) =>
     fetch(`${base}/v1/tts`, { method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` }, body: JSON.stringify({ text: `Hola ${run} ${vu} ${i}`, language: "es" }) }),
   );
@@ -303,7 +300,7 @@ async function main(): Promise<void> {
     console.error(`done: asr x${sockets}`);
   }
 
-  console.log(`\nGateway load test: ${DURATION_MS / 1000} s per row, Node ${process.version}, ${process.platform}, gateway heap cap ${heapCap[0] ?? "default"}. Overhead = client latency - mock delay (${TRANSLATE_DELAY_MS} ms translate, ${TTS_DELAY_MS} ms TTS, 0 for cache hits).`);
+  console.log(`\nGateway load test: ${DURATION_MS / 1000} s per row, Node ${process.version}, ${process.platform}, gateway heap cap ${heapCap[0] ?? "default"}. Overhead = client latency - mock delay (${TRANSLATE_DELAY_MS} ms translate, ${TTS_DELAY_MS} ms TTS).`);
   console.log("| scenario | VUs | requests | ok/s | client - mock delay ms p50 / p95 / p99 | client - provider ms p50 / p95 / p99 | gw - provider ms p50 / p99 | session ms p50 / p99 | 429 | errors | peak RSS / heap MB | gateway CPU (1 core) |");
   console.log("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |");
   for (const row of rows) console.log(row);

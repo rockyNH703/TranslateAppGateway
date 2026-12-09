@@ -1,12 +1,13 @@
 import type { AddressInfo } from "node:net";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.ts";
-import { LruCache, SingleFlight } from "../src/cache.ts";
+import { SingleFlight } from "../src/cache.ts";
 import { createCatalog } from "../src/catalog.ts";
 import { loadConfig } from "../src/config.ts";
 import { createUpstream } from "../src/upstream.ts";
 
-// Latency work (2026-12-08): response caches, single-flight, Server-Timing, per-client budgets, warm catalog.
+// Latency work (2026-12-08): single-flight, Server-Timing, per-client budgets, warm catalog. The response caches were
+// removed on 2026-12-09 (owner rule: no translation or speech content is kept, not even in memory).
 const ENV = {
   OLLALINK_API_KEY: "perf-partner-key-do-not-leak",
   GATEWAY_TOKEN_SECRET: "p".repeat(40),
@@ -19,42 +20,6 @@ const ENV = {
 };
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 const TIMING = /^gw;dur=\d+(\.\d)?, provider;dur=(\d+(\.\d)?)$/;
-const providerDur = (res: Response) => Number(TIMING.exec(res.headers.get("server-timing") ?? "")?.[2]);
-
-describe("LruCache", () => {
-  it("evicts the least recently used entry when the entry cap is reached", () => {
-    const cache = new LruCache<string>(2, 1_000, 60_000);
-    cache.set("a", "A", 1);
-    cache.set("b", "B", 1);
-    expect(cache.get("a")).toBe("A"); // a is now the most recently used
-    cache.set("c", "C", 1);
-    expect(cache.get("b")).toBeUndefined();
-    expect(cache.get("a")).toBe("A");
-    expect(cache.get("c")).toBe("C");
-  });
-
-  it("evicts until the byte cap holds and never stores a value larger than the cap", () => {
-    const cache = new LruCache<string>(100, 10, 60_000);
-    cache.set("a", "A", 4);
-    cache.set("b", "B", 4);
-    cache.set("c", "C", 4);
-    expect([cache.size, cache.bytes]).toEqual([2, 8]);
-    expect(cache.get("a")).toBeUndefined();
-    cache.set("huge", "H", 11);
-    expect(cache.get("huge")).toBeUndefined();
-    expect(cache.bytes).toBe(8);
-  });
-
-  it("expires entries after the TTL, on read and on sweep", () => {
-    const cache = new LruCache<string>(10, 100, 1_000);
-    cache.set("a", "A", 1, 0);
-    cache.set("b", "B", 1, 500);
-    expect(cache.get("a", 999)).toBe("A");
-    expect(cache.get("a", 1_000)).toBeUndefined();
-    cache.sweep(1_500);
-    expect([cache.size, cache.bytes]).toEqual([0, 0]);
-  });
-});
 
 describe("SingleFlight", () => {
   it("runs once for concurrent callers and aborts the shared run only when every caller has gone", async () => {
@@ -148,49 +113,37 @@ describe("gateway latency features", () => {
     expect(res.headers.get("server-timing")).toMatch(TIMING);
   });
 
-  it("answers an identical translation from the cache: no provider call, no budget spent, Server-Timing provider 0", async () => {
+  it("never answers from a cache: every identical translation is a provider call and spends the user's share", async () => {
     const token = await session();
     const text = "x".repeat(60); // the client's hourly share is 100 characters
     const before = upstreamCalls("/v1/translate");
     const first = await post("/v1/translate", token, { text, target: "es" });
     expect(first.status).toBe(200);
     expect(first.headers.get("server-timing")).toMatch(TIMING);
-    for (let i = 0; i < 3; i++) {
-      const again = await post("/v1/translate", token, { text, target: "es" });
-      expect(again.status).toBe(200); // 4 x 60 characters would be over the share; hits spend nothing
-      expect(providerDur(again)).toBe(0);
-      expect(await again.json()).toEqual({ translation: `T:${text}`, source: "en", target: "es", numbers_verified: true, characters: 60 });
-    }
+    expect(await first.json()).toEqual({ translation: `T:${text}`, source: "en", target: "es", numbers_verified: true, characters: 60 });
+    expect((await post("/v1/translate", token, { text, target: "es" })).status).toBe(429); // 60 + 60 > 100: it was spent
     expect(upstreamCalls("/v1/translate")).toBe(before + 1);
-    // A different text is a provider call and does spend: 60 + 60 > 100.
-    expect((await post("/v1/translate", token, { text: "y".repeat(60), target: "es" })).status).toBe(429);
-    const line = logs.findLast((l) => l.message === "request" && l.fields.cache === "hit");
-    expect(line?.fields).toMatchObject({ path: "/v1/translate", status: 200, upstream_ms: 0 });
+    const streamed = await post("/v1/translate", await session(), { text: "streamed", target: "es" }, { Accept: "text/event-stream" });
+    expect(await streamed.text()).toContain('"done":true,"translation":"S:streamed"');
+    const again = await post("/v1/translate", await session(), { text: "streamed", target: "es" }, { Accept: "text/event-stream" });
+    expect(await again.text()).toContain('"done":true,"translation":"S:streamed"');
+    expect(upstreamCalls("/v1/translate")).toBe(before + 3);
     expect(JSON.stringify(logs)).not.toContain(text);
   });
 
-  it("serves a cached translation to an SSE request as one delta and the final event", async () => {
+  it("refunds a reservation the provider never served, and never charges a refused request", async () => {
     const token = await session();
-    await post("/v1/translate", token, { text: "cached for sse", target: "es" });
-    const before = upstreamCalls("/v1/translate");
-    const res = await post("/v1/translate", token, { text: "cached for sse", target: "es" }, { Accept: "text/event-stream" });
-    expect(res.headers.get("content-type")).toContain("text/event-stream");
-    expect(res.headers.get("server-timing")).toMatch(TIMING);
-    expect(await res.text()).toBe(
-      'data: {"delta":"T:cached for sse"}\n\ndata: {"done":true,"translation":"T:cached for sse","source":"en","target":"es","numbers_verified":true,"characters":14}\n\n',
-    );
-    expect(upstreamCalls("/v1/translate")).toBe(before);
+    expect((await post("/v1/translate", token, { text: "cannot translate", target: "es" })).status).toBe(502); // 16 chars refunded
+    expect((await post("/v1/translate", token, { text: "r".repeat(95), target: "es" })).status).toBe(200);
+    expect((await post("/v1/translate", token, { text: "r".repeat(10), target: "es" })).status).toBe(429); // refused: charges nothing
+    expect((await post("/v1/translate", token, { text: "r".repeat(5), target: "es" })).status).toBe(200); // 95 + 5 = 100
   });
 
-  it("caches the final result of a provider stream for later JSON requests", async () => {
+  it("never overspends a share under concurrent requests", async () => {
     const token = await session();
-    const streamed = await post("/v1/translate", token, { text: "streamed", target: "es" }, { Accept: "text/event-stream" });
-    expect(streamed.headers.get("server-timing")).toMatch(TIMING);
-    expect(await streamed.text()).toContain('"done":true,"translation":"S:streamed"');
-    const before = upstreamCalls("/v1/translate");
-    const res = await post("/v1/translate", token, { text: "streamed", target: "es" });
-    expect(await res.json()).toMatchObject({ translation: "S:streamed" });
-    expect(upstreamCalls("/v1/translate")).toBe(before);
+    const results = await Promise.all(Array.from({ length: 6 }, (_, i) => post("/v1/translate", token, { text: `${i}${"c".repeat(29)}`, target: "es" })));
+    expect(results.filter((r) => r.status === 200)).toHaveLength(3); // 3 x 30 <= 100 < 4 x 30
+    expect(results.filter((r) => r.status === 429)).toHaveLength(3);
   });
 
   it("shares one provider call between one client's concurrent identical requests, even when one caller aborts", async () => {
@@ -261,23 +214,18 @@ describe("gateway latency features", () => {
     expect((await post("/v1/translate", await session(), { text: "b".repeat(20), target: "es" })).status).toBe(200);
   });
 
-  it("caches text-to-speech audio with its content type and voice; hits skip the provider and the budget", async () => {
+  it("never caches text-to-speech audio: identical speech is a provider call each time", async () => {
     const token = await session();
     const before = upstreamCalls("/v1/audio/speech");
-    const text = "h".repeat(30); // the client's TTS share is 50 characters
-    const first = await post("/v1/tts", token, { text, language: "es" });
-    expect(first.headers.get("server-timing")).toMatch(TIMING);
-    expect(new Uint8Array(await first.arrayBuffer())).toEqual(new Uint8Array([7, 7, 7]));
-    const hit = await post("/v1/tts", token, { text, language: "es" });
-    expect(hit.status).toBe(200);
-    expect(hit.headers.get("content-type")).toBe("audio/mpeg");
-    expect(hit.headers.get("x-voice")).toBe("noa");
-    expect(hit.headers.get("content-length")).toBe("3");
-    expect(providerDur(hit)).toBe(0);
-    expect(new Uint8Array(await hit.arrayBuffer())).toEqual(new Uint8Array([7, 7, 7]));
-    expect(upstreamCalls("/v1/audio/speech")).toBe(before + 1);
-    // wav is different audio: a provider call, and 30 + 30 > 50.
-    expect((await post("/v1/tts", token, { text, language: "es", format: "wav" })).status).toBe(429);
+    const text = "h".repeat(20); // the client's TTS share is 50 characters
+    for (let i = 0; i < 2; i++) {
+      const res = await post("/v1/tts", token, { text, language: "es" });
+      expect(res.headers.get("server-timing")).toMatch(TIMING);
+      expect(res.headers.get("x-voice")).toBe("noa");
+      expect(new Uint8Array(await res.arrayBuffer())).toEqual(new Uint8Array([7, 7, 7]));
+    }
+    expect(upstreamCalls("/v1/audio/speech")).toBe(before + 2);
+    expect((await post("/v1/tts", token, { text, language: "es" })).status).toBe(429); // 3 x 20 > 50: each one spent
   });
 
   it("streams audio over 1 MB without keeping it", async () => {

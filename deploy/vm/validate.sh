@@ -56,6 +56,13 @@ done
 grep -q 'oom_score_adj: 500' compose.yaml && grep -c '<<: \*hardening' compose.yaml | grep -qx 3 && pass "hardening anchor on all 3 services" || fail "hardening anchor"
 grep -q 'internal: true' compose.yaml && pass "backend network internal" || fail "backend network not internal"
 grep -nE 'image: .*:latest|image: [^@]*$' compose.yaml | grep -v 'translateapp-gateway:' | grep -q . && fail "image not pinned by digest" || pass "third-party images pinned by digest"
+grep -q 'DATABASE_URL_FILE: /run/secrets/gateway_database_url' compose.yaml &&
+  grep -q '^    secrets: \[ollalink_api_key, gateway_token_secret, gateway_database_url\]$' compose.yaml &&
+  pass "gateway connects as gw_rw (gateway_database_url), not the owner" || fail "gateway database secret"
+[ "$(grep -c '^    proxy_set_header X-Request-Id \$request_id;' edge.conf.template)" = 2 ] &&
+  sed -n '/^log_format/,/;$/p' edge.conf.template | grep -q '"request_id":"\$request_id"' &&
+  pass "edge: request id sent to the gateway (/v1/, realtime) and logged" || fail "edge request id"
+grep -q '^  client_body_buffer_size 64k;' edge.conf.template && pass "edge: request bodies never written to temp files" || fail "edge client_body_buffer_size"
 grep -q 'return 444' edge.conf.template && grep -q 'X-Forwarded-For $client_ip' edge.conf.template && pass "edge: unknown Host dropped, XFF rebuilt" || fail "edge host/xff"
 sed -n '/^log_format/,/;$/p' edge.conf.template | grep -q '\$request_uri\|\$request\b\|\$args\|\$http_sec_websocket_protocol' && fail "edge log may contain query/token" || pass "edge log has no query string or WS token"
 

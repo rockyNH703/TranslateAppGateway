@@ -162,6 +162,62 @@ render_edge() {
   chmod 0644 "$1/edge.conf"
 }
 
+# put_secret <name> <uid> <value>: creates one secret file (0400, owned by uid:uid); never overwrites. Values are never
+# printed and never on a command line (printf is a builtin).
+put_secret() {
+  local f=$ETC_DIR/secrets/$1
+  if [ -e "$f" ]; then log "$1 exists, kept"; return 0; fi
+  printf '%s' "$3" | install -m 0400 -o "$2" -g "$2" /dev/stdin "$f"
+  log "$1 created"
+}
+
+# Prints the gw_rw password; it must be openssl hex (so it is safe inside a SQL literal and a URL).
+gw_db_password() {
+  local pw
+  pw=$(cat "$ETC_DIR/secrets/gw_db_password") || return 1
+  [[ "$pw" =~ ^[0-9a-f]{64}$ ]] || { echo "translateapp: gw_db_password is not 64 hex characters" >&2; return 1; }
+  printf '%s' "$pw"
+}
+
+# The gateway's least-privilege login (role gw_rw, migrations/001): its password (root only; migrate_db sets it in
+# Postgres) and the gateway's URL derived from it. Never overwrites; the caller holds the lock.
+ensure_gw_secrets() {
+  local pw
+  put_secret gw_db_password 0 "$(openssl rand -hex 32)"
+  pw=$(gw_db_password) || die "invalid $ETC_DIR/secrets/gw_db_password"
+  put_secret gateway_database_url 1000 "postgres://gw_rw:$pw@postgres:5432/translateapp"
+  [ "$(cat "$ETC_DIR/secrets/gateway_database_url")" = "postgres://gw_rw:$pw@postgres:5432/translateapp" ] ||
+    die "$ETC_DIR/secrets/gateway_database_url does not match gw_db_password"
+}
+
+# Waits until this environment's Postgres accepts TCP connections (on a first start the entrypoint's init server listens
+# only on the socket, then restarts); returns non-zero on timeout.
+wait_postgres() {
+  for _ in $(seq 1 30); do
+    docker exec "${PROJECT}-postgres" pg_isready -q -h 127.0.0.1 -U translateapp -d translateapp && return 0
+    sleep 2
+  done
+  return 1
+}
+
+# migrate_db <release dir>: applies every migration of the release kit (sorted; each idempotent, each in one
+# transaction) as the database owner, then gives gw_rw LOGIN and its password (over stdin, never on a command line).
+# Explicit returns: callers use `migrate_db ... || fail_back`, and set -e does not apply inside such a call.
+migrate_db() {
+  local f pw files=("$1"/kit/migrations/*.sql)
+  local psql=(docker exec -i -e "PGOPTIONS=-c lock_timeout=10s" "${PROJECT}-postgres"
+    psql -X -q -v ON_ERROR_STOP=1 -U translateapp -d translateapp)
+  [ -f "${files[0]}" ] || { log "no migrations in $1/kit/migrations"; return 1; }
+  for f in "${files[@]}"; do
+    log "applying migration ${f##*/}"
+    "${psql[@]}" --single-transaction -f - <"$f" || { log "migration ${f##*/} failed (rolled back)"; return 1; }
+  done
+  pw=$(gw_db_password) || return 1
+  # This session logs no statement, not even on error: the statement carries the password.
+  printf "SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\nALTER ROLE gw_rw WITH LOGIN PASSWORD '%s';\n" "$pw" |
+    "${psql[@]}" || { log "setting the gw_rw login failed"; return 1; }
+}
+
 # Waits for the edge (and through it the gateway) to answer; returns non-zero on timeout.
 wait_healthy() {
   local host

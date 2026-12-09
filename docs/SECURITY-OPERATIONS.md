@@ -20,11 +20,11 @@ instead of `text`, Telegram needs the Bot API; pick one and the payload line in 
 Useful read-only queries (inside the Postgres container: `docker exec -it translateapp-postgres psql -U translateapp`):
 ```sql
 -- rejections per hour and kind, last 24 h
-SELECT hour, kind, sum(count) FROM security_events WHERE hour > now() - interval '1 day' GROUP BY 1, 2 ORDER BY 1 DESC, 3 DESC;
+SELECT hour, kind, sum(count) FROM gw.security_events WHERE hour > now() - interval '1 day' GROUP BY 1, 2 ORDER BY 1 DESC, 3 DESC;
 -- busiest address fingerprints (keyed hash, not an IP) in the last day
-SELECT ip_fp, sum(count) FROM security_events WHERE hour > now() - interval '1 day' GROUP BY 1 ORDER BY 2 DESC LIMIT 20;
+SELECT ip_fp, sum(count) FROM gw.security_events WHERE hour > now() - interval '1 day' GROUP BY 1 ORDER BY 2 DESC LIMIT 20;
 -- current spend windows
-SELECT name, key, window_start, used FROM budget_windows WHERE key = '' ORDER BY name;
+SELECT name, key, window_start, used FROM gw.budget_windows WHERE key = '' ORDER BY name;
 ```
 
 ## 2. Host firewall (VM) — plan only, owner decision (B-18)
@@ -64,7 +64,10 @@ their next call and silently fetch a new session (built into the web, desktop an
 token leak.
 
 **Database password**: `ALTER ROLE translateapp PASSWORD '<new>'` inside the container, then update `db_password`
-(uid 999) and `database_url` (uid 1000) together and restart the gateway. Only needed if the files leaked.
+(uid 999) and `database_url` (uid 1000) together. Only needed if the files leaked (the gateway itself uses `gw_rw`).
+**Gateway database login** (`gw_rw`): write a new `openssl rand -hex 32` into `gw_db_password` (0400 root) and the matching
+`gateway_database_url` (0400 uid 1000), then deploy (deploy.sh sets the password) or restart the gateway after
+`ALTER ROLE gw_rw PASSWORD` over stdin.
 
 **Cloudflare tunnel token**: Cloudflare dashboard > the `translateapp` tunnel > Refresh token, write the new
 `TUNNEL_TOKEN` into `/etc/translateapp/cloudflared.env` (0600), `systemctl restart translateapp-cloudflared`.

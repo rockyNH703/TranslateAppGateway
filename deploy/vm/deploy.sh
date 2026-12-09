@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # deploy.sh prod|staging <release>  (runs ON the VM as root; push.sh uploads the release and calls it)
-# Builds the gateway image, backs up the database, switches the active release in /opt/<project>/.env, verifies
-# health and rolls back automatically on failure. Touches only TranslateApp resources.
+# Builds the gateway image, backs up the database, switches the active release in /opt/<project>/.env, applies the
+# database migrations (as the owner, before the new gateway starts), verifies health and rolls back automatically on
+# failure. Touches only TranslateApp resources.
 set -euo pipefail
 . "$(dirname "$0")/lib.sh"
 init_env "${1:-}"
@@ -20,7 +21,10 @@ for d in gateway web kit; do [ -d "$REL_DIR/$d" ] || die "release is missing $d/
 [ -f "$ETC_DIR/deploy.conf" ] || die "missing $ETC_DIR/deploy.conf (PUBLIC_HOST=...)"
 public_host=$(sed -n 's/^PUBLIC_HOST=//p' "$ETC_DIR/deploy.conf")
 [[ "$public_host" =~ ^[a-z0-9.-]+$ ]] || die "PUBLIC_HOST in $ETC_DIR/deploy.conf must be exactly one valid hostname"
-for s in ollalink_api_key gateway_token_secret database_url db_password; do
+[ -d "$ETC_DIR/secrets" ] || die "missing $ETC_DIR/secrets (run secrets-init.sh)"
+ensure_gw_secrets
+# database_url (owner login) stays: older releases, and so rollbacks, still connect with it.
+for s in ollalink_api_key gateway_token_secret database_url db_password gw_db_password gateway_database_url; do
   [ -s "$ETC_DIR/secrets/$s" ] || die "missing secret $ETC_DIR/secrets/$s (see secrets-init.sh)"
 done
 BEFORE=$(foreign_snapshot)
@@ -41,9 +45,12 @@ check_disk
 
 PREVIOUS=""
 [ -f "$APP_DIR/.env" ] && PREVIOUS=$(current_release)
-if [ -n "$PREVIOUS" ] && docker ps --format '{{.Names}}' | grep -qx "${PROJECT}-postgres"; then
+if [ -n "$PREVIOUS" ]; then
+  # The migrations change the database, so there is always a backup first (Postgres is started if it was stopped).
+  { tcompose up -d postgres && wait_postgres; } || die "postgres of $PREVIOUS is not ready; release not switched"
   "$(dirname "$0")/backup.sh" "$ENVIRONMENT" --no-lock
 fi
+MIGRATED=
 
 # Puts the previous release back (or clears a failed first release) and stops with an error.
 fail_back() {
@@ -52,6 +59,8 @@ fail_back() {
   if [ -n "$PREVIOUS" ]; then
     cp "$APP_DIR/.env.previous" "$APP_DIR/.env"
     tcompose up -d --remove-orphans || true
+    # An older gateway that kept running recreates its tables (in public, empty) only when it starts.
+    [ -z "$MIGRATED" ] || tcompose restart gateway || true
     if wait_healthy; then log "rolled back to $PREVIOUS"; else log "ROLLBACK ALSO UNHEALTHY: run status.sh"; fi
   else
     tcompose stop || true
@@ -65,9 +74,13 @@ fail_back() {
 write_env "$RELEASE" "$APP_DIR/.env"
 check_backup_window
 log "starting release $RELEASE (previous: ${PREVIOUS:-none})"
+# Schema first, as the owner: the new gateway runs no DDL and refuses an older schema.
+{ tcompose up -d postgres && wait_postgres; } || fail_back "postgres not ready"
+migrate_db "$REL_DIR" || fail_back "database migration failed"
+MIGRATED=1
 tcompose up -d --remove-orphans || fail_back "compose up failed"
 wait_healthy || fail_back "not healthy"
-# Real-database check inside the new gateway (migration, upsert read-back, events, purge).
+# Real-database check inside the new gateway: shared budget windows, events, purge, and that it runs as gw_rw without DDL.
 docker exec "${PROJECT}-gateway" node src/selfcheck.ts || fail_back "gateway selfcheck failed"
 
 # Keep the active release and the two before it; remove older release dirs and their images only.

@@ -3,8 +3,9 @@
 
 # Access log without query strings or headers (the speech token travels in Sec-WebSocket-Protocol). Set per server:
 # a server-level access_log replaces the image's http-level one, which logs $request (with the query string).
+# request_id is nginx's own random id, also sent to the gateway as X-Request-Id: one id joins the edge and gateway lines.
 log_format translateapp escape=json
-  '{"time":"$time_iso8601","method":"$request_method","path":"$uri","status":$status,'
+  '{"time":"$time_iso8601","request_id":"$request_id","method":"$request_method","path":"$uri","status":$status,'
   '"bytes":$body_bytes_sent,"ms":$request_time,"upstream_ms":"$upstream_response_time"}';
 server_tokens off;
 
@@ -30,6 +31,7 @@ server {
   server_name __PUBLIC_HOST__ __LEGACY_HOSTS__;
   access_log /dev/stdout translateapp;
   client_max_body_size 64k;
+  client_body_buffer_size 64k; # = the body limit: request bodies stay in memory, never in nginx temp files (privacy)
   # Resolve the gateway per request (Docker DNS), so a restarted gateway with a new address is found at once.
   resolver 127.0.0.11 valid=10s ipv6=off;
   set $gateway gateway:8787;
@@ -59,6 +61,7 @@ server {
     proxy_http_version 1.1;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $client_ip;
+    proxy_set_header X-Request-Id $request_id; # replaces any client-sent id
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection $connection_upgrade;
     proxy_read_timeout 660s; # gateway caps a session at 600 s
@@ -71,6 +74,7 @@ server {
     proxy_http_version 1.1;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $client_ip;
+    proxy_set_header X-Request-Id $request_id; # replaces any client-sent id
     proxy_set_header Connection "";
     proxy_buffering off; # translate streams (SSE)
     proxy_read_timeout 120s; # gateway upstream ceiling is 90 s

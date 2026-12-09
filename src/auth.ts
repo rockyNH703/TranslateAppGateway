@@ -1,6 +1,8 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Platform } from "../contract/api.ts";
+import type { Config } from "./config.ts";
 import { HttpError } from "./errors.ts";
+import type { JwtVerifier } from "./jwt.ts";
 
 export interface TokenClaims {
   /** client_id */
@@ -57,4 +59,31 @@ export function verifyToken(token: string, secret: Buffer, now = Date.now()): To
 export function bearerToken(header: string | undefined): string | null {
   const match = /^Bearer\s+([A-Za-z0-9._-]+)$/i.exec(header ?? "");
   return match ? match[1] : null;
+}
+
+/** Who a request is from, whichever token type authenticated it. `sub` keys rate limits and budgets. */
+export interface Principal {
+  /** Legacy: the client id. Account: "u:" + the account id, so the two namespaces can never collide. */
+  sub: string;
+  kind: "legacy" | "user";
+  plt?: Platform;
+}
+
+export type Authenticate = (token: string) => Promise<Principal>;
+
+/**
+ * One entry point for every token: legacy HS256 sessions (only while LEGACY_SESSIONS is on, recognised by their fixed
+ * header) and the auth service's Ed25519 JWTs (verified offline against its JWKS).
+ */
+export function createAuthenticator(config: Pick<Config, "tokenSecret" | "legacySessions">, verifier: JwtVerifier | null): Authenticate {
+  return async (token) => {
+    if (token.startsWith(`${HEADER}.`)) {
+      if (!config.legacySessions) throw new HttpError(401, "unauthorized", "Anonymous sessions have ended. Sign in to continue.");
+      const claims = verifyToken(token, config.tokenSecret);
+      return { sub: claims.sub, kind: "legacy", plt: claims.plt };
+    }
+    if (!verifier) throw new HttpError(401, "unauthorized", "Invalid session token.");
+    const { sub } = await verifier.verify(token);
+    return { sub: `u:${sub}`, kind: "user" };
+  };
 }

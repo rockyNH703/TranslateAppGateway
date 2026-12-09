@@ -56,12 +56,12 @@ export function applyCors(req: IncomingMessage, res: ServerResponse, allowed: Se
   if (origin && allowed.has(origin)) {
     res.setHeader("Access-Control-Allow-Origin", origin);
     res.setHeader("Vary", "Origin");
-    res.setHeader("Access-Control-Expose-Headers", "X-Voice, Retry-After, Server-Timing");
+    res.setHeader("Access-Control-Expose-Headers", "X-Voice, Retry-After, Server-Timing, X-Request-Id");
   }
   if (req.method !== "OPTIONS") return false;
   if (origin && allowed.has(origin)) {
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept");
+    res.setHeader("Access-Control-Allow-Headers", "Authorization, Content-Type, Accept, X-Request-Id");
     res.setHeader("Access-Control-Max-Age", "600");
   }
   res.writeHead(204, SECURITY_HEADERS);

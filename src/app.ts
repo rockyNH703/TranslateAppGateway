@@ -1,18 +1,20 @@
-import { createServer, type Server } from "node:http";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createAsrRelay, type OpenUpstream } from "./asr.ts";
-import { LruCache } from "./cache.ts";
+import { createAuthenticator } from "./auth.ts";
 import { CATALOG_REFRESH_MS, createCatalog } from "./catalog.ts";
 import type { Config } from "./config.ts";
+import { errorTag } from "./errors.ts";
 import { applyCors, clientIp, fingerprint, sendError, sendJson } from "./http.ts";
+import { createJwtVerifier } from "./jwt.ts";
 import { createPersistence } from "./persistence.ts";
 import { Budget, KeyedBudget, RateLimiter } from "./rateLimit.ts";
-import { type CachedAudio, createRoutes, type RequestTiming } from "./routes.ts";
+import { createRoutes, type RequestTiming } from "./routes.ts";
 import type { Store } from "./store.ts";
-import type { TranslateResponse } from "../contract/api.ts";
 import { createUpstream, type Logger } from "./upstream.ts";
 
 const DRAIN_MS = 8_000; // in-flight requests get this long after SIGTERM before connections are cut
-const CACHE_TTL_MS = 24 * 3_600_000;
 const CLIENT_CLOSED = 499; // logged when the client left before the answer (nginx convention); never sent
 
 export interface AppOptions {
@@ -43,9 +45,28 @@ export const jsonLogger: Logger = (level, message, fields = {}) => {
   else console.log(line);
 };
 
+/** A caller-supplied request ID is kept only in this shape (the edge sends nginx's 32-hex $request_id). */
+const REQUEST_ID = /^[A-Za-z0-9._:-]{8,128}$/;
+
+/** The request's ID: a well-formed incoming X-Request-Id, else a new UUID. Written back to the request headers. */
+function requestIdOf(req: IncomingMessage): string {
+  const given = req.headers["x-request-id"];
+  const id = typeof given === "string" && REQUEST_ID.test(given) ? given : randomUUID();
+  req.headers["x-request-id"] = id;
+  return id;
+}
+
 export function createApp(config: Config, options: AppOptions = {}): App {
-  const log = options.log ?? jsonLogger;
+  const baseLog = options.log ?? jsonLogger;
+  // Every log line written while a request is handled carries its ID (AsyncLocalStorage follows the awaits).
+  const requestIds = new AsyncLocalStorage<string>();
+  const log: Logger = (level, message, fields = {}) => {
+    const id = requestIds.getStore();
+    baseLog(level, message, id ? { ...fields, request_id: id } : fields);
+  };
   const upstream = createUpstream(config.ollalinkKey, log, options.fetchImpl);
+  const verifier = config.auth ? createJwtVerifier(config.auth, options.fetchImpl ?? fetch, log) : null;
+  const authenticate = createAuthenticator(config, verifier);
   const catalog = createCatalog(config, upstream);
   const limiters = {
     sessionsPerIp: new RateLimiter(config.limits.sessionsPerIpPerMinute),
@@ -62,14 +83,9 @@ export function createApp(config: Config, options: AppOptions = {}): App {
     translateCharsPerClient: new KeyedBudget(config.limits.translateCharsPerClientPerHour),
     ttsCharsPerClient: new KeyedBudget(config.limits.ttsCharsPerClientPerHour),
   };
-  // Identical requests within a day are answered from memory: no provider call, no budget spent. Never on disk or in logs.
-  const caches = {
-    translations: new LruCache<TranslateResponse>(5_000, 8 * 1024 * 1024, CACHE_TTL_MS),
-    speech: new LruCache<CachedAudio>(10_000, 32 * 1024 * 1024, CACHE_TTL_MS),
-  };
   const asrConnects = new RateLimiter(config.limits.asrConnectsPerClientPerMinute);
   const asrConnectsPerIp = new RateLimiter(config.limits.asrConnectsPerIpPerMinute);
-  const handle = createRoutes({ config, catalog, upstream, limiters, budgets, caches, log });
+  const handle = createRoutes({ config, catalog, upstream, limiters, budgets, authenticate, log });
   const persistence = createPersistence(
     options.store ?? null,
     {
@@ -77,7 +93,7 @@ export function createApp(config: Config, options: AppOptions = {}): App {
       perIp: {
         translate_ip: budgets.translateCharsPerIp,
         tts_ip: budgets.ttsCharsPerIp,
-        translate_client: budgets.translateCharsPerClient,
+        translate_client: budgets.translateCharsPerClient, // per user (account or legacy client)
         tts_client: budgets.ttsCharsPerClient,
       },
     },
@@ -90,19 +106,26 @@ export function createApp(config: Config, options: AppOptions = {}): App {
     connectsPerClient: asrConnects,
     connectsPerIp: asrConnectsPerIp,
     log,
+    authenticate,
     openUpstream: options.openUpstream,
     audit: (reason, ipFingerprint) => persistence.record(`asr_${reason}`, ipFingerprint),
   });
-  const tag = (ip: string) => fingerprint(config.tokenSecret, ip);
+  const tag = (ip: string) => fingerprint(config.logKey, ip);
 
   const sweep = setInterval(() => {
-    for (const limiter of [...Object.values(limiters), asrConnects, asrConnectsPerIp, ...Object.values(budgets), ...Object.values(caches)]) {
+    for (const limiter of [...Object.values(limiters), asrConnects, asrConnectsPerIp, ...Object.values(budgets)]) {
       if ("sweep" in limiter) limiter.sweep();
     }
   }, 60_000);
   sweep.unref();
 
-  const server = createServer(async (req, res) => {
+  const server = createServer((req, res) => {
+    const requestId = requestIdOf(req);
+    res.setHeader("X-Request-Id", requestId);
+    void requestIds.run(requestId, () => serve(req, res));
+  });
+
+  async function serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const timing: RequestTiming = { started: performance.now() };
     let status = 200;
     try {
@@ -126,7 +149,7 @@ export function createApp(config: Config, options: AppOptions = {}): App {
         if (!res.destroyed) res.destroy();
         return;
       }
-      if (!(error instanceof Error && error.name === "HttpError")) log("error", "unhandled request error", { error: (error as Error)?.message });
+      if (!(error instanceof Error && error.name === "HttpError")) log("error", "unhandled request error", { error: errorTag(error) });
       status = sendError(res, error);
     } finally {
       const path = (req.url ?? "/").split("?")[0];
@@ -141,24 +164,25 @@ export function createApp(config: Config, options: AppOptions = {}): App {
       }
       if (path !== "/healthz" && path !== "/readyz") log(security ? "warn" : "info", "request", fields);
     }
-  });
+  }
   server.headersTimeout = 15_000;
   server.requestTimeout = 120_000;
   server.on("upgrade", (req, socket, head) => {
     // This listener runs outside the request try/catch: a throw here would take the whole process down.
     socket.on("error", () => socket.destroy());
     try {
-      if (asr.upgrade(req, socket, head)) return;
+      const requestId = requestIdOf(req);
+      if (requestIds.run(requestId, () => asr.upgrade(req, socket, head))) return;
       socket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     } catch (error) {
-      log("warn", "bad upgrade request", { error: (error as Error)?.message, ip: tag(clientIp(req, config.trustProxyHops)) });
+      log("warn", "bad upgrade request", { error: errorTag(error), ip: tag(clientIp(req, config.trustProxyHops)) });
       socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
     }
     socket.destroy();
   });
 
   let keepWarm: ReturnType<typeof setInterval> | null = null;
-  const warmFailed = (error: unknown) => log("warn", "language catalog refresh failed", { error: (error as Error)?.message });
+  const warmFailed = (error: unknown) => log("warn", "language catalog refresh failed", { error: errorTag(error) });
 
   return {
     server,
@@ -175,6 +199,7 @@ export function createApp(config: Config, options: AppOptions = {}): App {
     // Graceful: stop accepting, let in-flight requests finish (bounded), end live speech sessions, flush budgets.
     close: async () => {
       clearInterval(sweep);
+      verifier?.close();
       if (keepWarm) clearInterval(keepWarm);
       asr.close();
       const closed = new Promise<void>((resolve) => server.close(() => resolve()));

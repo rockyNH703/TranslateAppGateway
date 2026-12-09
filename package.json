@@ -27,6 +27,7 @@
     "restore:translate": "bash deploy/vm/remote.sh restore prod"
   },
   "dependencies": {
+    "jose": "6.2.19",
     "pg": "8.23.1",
     "undici": "7.30.5",
     "ws": "8.23.1"

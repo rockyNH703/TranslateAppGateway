@@ -1,19 +1,18 @@
-import type { Budget, KeyedBudget } from "./rateLimit.ts";
-import type { BudgetRow, EventRow, Store } from "./store.ts";
+import type { Budget, KeyedBudget, SettleResult } from "./rateLimit.ts";
+import type { BudgetDeltaRow, EventRow, Store } from "./store.ts";
 import type { Logger } from "./upstream.ts";
 
 const FLUSH_MS = 5_000;
 const HOUR_MS = 3_600_000;
 const EVENT_RETENTION_MS = 30 * 24 * HOUR_MS;
 const MAX_PENDING_EVENTS = 10_000; // bounds memory while the database is unreachable
-const MAX_RETRY_ROWS = 50_000; // the same for budget rows (per-client keys are caller-chosen)
 const MAX_EVENT_KEYS_PER_HOUR = 2_000; // bounds rows: further distinct addresses in an hour count as "overflow" (I9-4)
 const READY_CACHE_MS = 2_000; // /readyz is public through the edge; never one database round trip per probe (I9-3)
 
 export interface PersistedBudgets {
   /** Whole-gateway budgets by name. */
   global: Record<string, Budget>;
-  /** Per-address budgets by name. */
+  /** Keyed budgets (per address, per user) by name. */
   perIp: Record<string, KeyedBudget>;
 }
 
@@ -45,7 +44,6 @@ export function createPersistence(
   const now = options.now ?? (() => Date.now());
   let store = initialStore;
   const pendingEvents = new Map<string, EventRow>();
-  const retryBudgets = new Map<string, BudgetRow>(); // rows a failed flush could not write; newest wins
   let hourKeys = { hour: -1, keys: new Set<string>() };
   let healthy = true;
   let dropped = 0;
@@ -69,22 +67,35 @@ export function createPersistence(
 
   async function write(): Promise<void> {
     if (!store) return;
-    for (const [name, budget] of Object.entries(budgets.global)) retryBudgets.set(`${name}\n`, { name, key: "", ...budget.state() });
+    // Each budget hands over only what this process spent since its last write; the database adds it to the window and
+    // returns the shared total, so several instances add up instead of overwriting each other.
+    const taken: Array<BudgetDeltaRow & { settle: (result: SettleResult) => void }> = [];
+    for (const [name, budget] of Object.entries(budgets.global)) {
+      const delta = budget.takeDelta(now(), true); // also a zero delta, to read the other instances' spend
+      if (delta) taken.push({ name, key: "", ...delta, settle: (result) => budget.settle(delta.windowStart, result, now()) });
+    }
     for (const [name, keyed] of Object.entries(budgets.perIp)) {
-      for (const row of keyed.takeDirty()) {
-        if (retryBudgets.size >= MAX_RETRY_ROWS) break; // database down for long: later rows stay in memory only
-        retryBudgets.set(`${name}\n${row.key}`, { name, ...row });
+      for (const delta of keyed.takeDeltas(now())) {
+        taken.push({ name, ...delta, settle: (result) => keyed.settle(delta.key, delta.windowStart, result, now()) });
       }
     }
     const events = [...pendingEvents.values()];
     pendingEvents.clear();
+    let settled = false;
     try {
-      await store.saveBudgets([...retryBudgets.values()]);
-      retryBudgets.clear();
+      const totals = new Map((await store.addBudgets(taken.map(({ settle: _, ...row }) => row))).map((r) => [`${r.name}
+${r.key}`, r]));
+      for (const row of taken) {
+        const total = totals.get(`${row.name}
+${row.key}`);
+        row.settle(total && total.windowStart === row.windowStart ? { total: total.used } : "drop");
+      }
+      settled = true;
       await store.addEvents(events);
       if (!healthy) log("info", "database reachable again");
       healthy = true;
     } catch (error) {
+      if (!settled) for (const row of taken) row.settle("retry"); // written again with the next flush
       for (const event of events) addEvent(event);
       if (healthy) log("warn", "database unavailable; budgets kept in memory", { error: (error as Error).message });
       healthy = false;

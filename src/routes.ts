@@ -1,13 +1,13 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Platform, SessionResponse, TranslateResponse } from "../contract/api.ts";
-import { bearerToken, PLATFORMS, signToken, type TokenClaims, verifyToken } from "./auth.ts";
-import { cacheKey, type LruCache, SingleFlight } from "./cache.ts";
+import { type Authenticate, bearerToken, PLATFORMS, type Principal, signToken } from "./auth.ts";
+import { cacheKey, SingleFlight } from "./cache.ts";
 import { type Catalog, normalizeCode } from "./catalog.ts";
 import type { Config } from "./config.ts";
-import { badRequest, errorBody, HttpError } from "./errors.ts";
+import { badRequest, errorBody, errorTag, HttpError } from "./errors.ts";
 import { once } from "node:events";
 import { clientIp, fingerprint, readJson, sendJson } from "./http.ts";
-import type { Budget, KeyedBudget, RateLimiter } from "./rateLimit.ts";
+import { alignedStart, type Budget, type KeyedBudget, type RateLimiter } from "./rateLimit.ts";
 import type { Logger, Upstream } from "./upstream.ts";
 
 export interface Limiters {
@@ -27,26 +27,17 @@ export interface Budgets {
   ttsCharsPerClient: KeyedBudget;
 }
 
-/** Finished TTS audio, replayed byte for byte on a hit. */
-export interface CachedAudio {
-  body: Buffer;
-  contentType: string;
-  voice: string;
-}
-
-export interface Caches {
-  translations: LruCache<TranslateResponse>;
-  speech: LruCache<CachedAudio>;
-}
-
 /** Filled by the routes for the request log (app.ts) and the Server-Timing header. */
 export interface RequestTiming {
   /** performance.now() when the request arrived. */
   started: number;
   /** Provider time: the whole answer for JSON, time to the first byte (response headers) for streams. */
   upstreamMs?: number;
-  /** hit: served from the cache; shared: joined an identical in-flight provider call; miss: called the provider. */
-  cache?: "hit" | "shared" | "miss";
+  /**
+   * skip: answered without the provider (same source and target); shared: joined an identical in-flight provider call
+   * from the same user; miss: called the provider. Results are never cached (owner rule: no content is kept).
+   */
+  cache?: "skip" | "shared" | "miss";
 }
 
 interface Deps {
@@ -55,7 +46,7 @@ interface Deps {
   upstream: Upstream;
   limiters: Limiters;
   budgets: Budgets;
-  caches: Caches;
+  authenticate: Authenticate;
   log: Logger;
 }
 
@@ -64,7 +55,6 @@ const DESIGN_INSTRUCTIONS = "A calm, clear, natural speaking voice.";
 const STREAM_ERROR = `event: error\ndata: ${JSON.stringify(errorBody("upstream_unavailable", "The translation stream was interrupted."))}`;
 
 const MAX_STREAM_EVENT_CHARS = 256 * 1024; // far above any real delta or final result
-const MAX_CACHED_AUDIO_BYTES = 1024 * 1024; // longer audio is streamed but not kept
 
 const round = (ms: number) => Math.round(ms * 10) / 10;
 
@@ -83,9 +73,6 @@ async function timed<T>(timing: RequestTiming, call: () => Promise<T>): Promise<
   }
 }
 
-/** Approximate heap cost of a cached translation (UTF-16 strings plus object overhead). */
-const resultBytes = (key: string, result: TranslateResponse) => (key.length + JSON.stringify(result).length) * 2 + 128;
-
 /** What a TranslateResponse needs besides the provider's answer. */
 interface ResultContext {
   target: string;
@@ -100,9 +87,6 @@ function catalogCode(value: unknown, codes: ReadonlySet<string>): string | null 
   const code = normalizeCode(value);
   return codes.has(code) ? code : null;
 }
-
-/** Only a clean answer is worth keeping: an empty or number-unverified one may come out right on a retry. */
-const cacheable = (result: TranslateResponse): boolean => result.numbers_verified && result.translation.trim().length > 0;
 
 /** The contract's TranslateResponse, built only from known provider fields; codes must be catalog languages. */
 function translateResult(data: Record<string, unknown>, translation: string, { target, inputLength, codes }: ResultContext): TranslateResponse {
@@ -161,35 +145,44 @@ function limit(limiter: RateLimiter, key: string): void {
   if (wait > 0) throw new HttpError(429, "rate_limited", "Too many requests. Slow down and retry.", wait);
 }
 
-export function createRoutes({ config, catalog, upstream, limiters, budgets, caches, log }: Deps) {
+export function createRoutes({ config, catalog, upstream, limiters, budgets, authenticate: verify, log }: Deps) {
   const translateFlights = new SingleFlight<TranslateResponse>();
 
-  /** Global provider-spend ceiling: once spent, answer busy instead of calling the provider. */
-  function spend(budget: Budget, amount: number, name: string): void {
-    const wait = budget.spend(amount);
-    if (wait === 0) return;
-    log("warn", "budget exhausted", { budget: name, retry_after: wait });
-    throw new HttpError(503, "busy", "The service is at its usage limit. Try again later.", wait);
+  /**
+   * Reserves `amount` from the per-user share, the per-address share and the global ceiling, all or nothing: every
+   * budget is checked before any is charged, in one synchronous step, so a refused request charges nothing and
+   * concurrent requests cannot overspend. Returns a refund for when the provider never served the call.
+   */
+  function reserve(perClient: KeyedBudget, perIp: KeyedBudget, global: Budget, name: string, principal: Principal, ip: string, amount: number) {
+    // Keyed fingerprints, not raw addresses or account ids: these keys are persisted (gw.budget_windows).
+    const clientKey = fingerprint(config.logKey, `client:${principal.sub}`);
+    const ipKey = fingerprint(config.logKey, ip);
+    const now = Date.now();
+    const share = Math.max(perClient.wait(clientKey, amount, now), perIp.wait(ipKey, amount, now));
+    if (share > 0) throw new HttpError(429, "rate_limited", "Usage limit reached for now. Try again later.", share);
+    const wait = global.wait(amount, now);
+    if (wait > 0) {
+      log("warn", "budget exhausted", { budget: name, retry_after: wait });
+      throw new HttpError(503, "busy", "The service is at its usage limit. Try again later.", wait);
+    }
+    perClient.spend(clientKey, amount, now);
+    perIp.spend(ipKey, amount, now);
+    global.spend(amount, now);
+    const windowStart = alignedStart(now);
+    return (error: unknown) => {
+      // The provider refused or was unreachable: nothing was served. A timeout or a client abort may have cost provider
+      // work, so it stays charged.
+      if (!(error instanceof HttpError) || error.status === 504) return;
+      perClient.refund(clientKey, amount, windowStart);
+      perIp.refund(ipKey, amount, windowStart);
+      global.refund(amount, windowStart);
+    };
   }
 
-  /** Per-client or per-address share of the provider budget: a 429 for that key only. */
-  function spendShare(budget: KeyedBudget, key: string, amount: number): void {
-    const wait = budget.spend(key, amount);
-    if (wait > 0) throw new HttpError(429, "rate_limited", "Usage limit reached for now. Try again later.", wait);
-  }
-
-  /** Only provider calls spend budgets: cache hits and shared in-flight calls are free (they still passed the rate limits). */
-  function spendChars(perClient: KeyedBudget, perIp: KeyedBudget, global: Budget, name: string, claims: TokenClaims, ip: string, amount: number): void {
-    // Keyed fingerprints, not raw addresses or client ids: these keys are persisted to Postgres (budget_windows).
-    spendShare(perClient, fingerprint(config.tokenSecret, `client:${claims.sub}`), amount);
-    spendShare(perIp, fingerprint(config.tokenSecret, ip), amount);
-    spend(global, amount, name);
-  }
-
-  function authenticate(req: IncomingMessage): TokenClaims {
+  async function authenticate(req: IncomingMessage): Promise<Principal> {
     const token = bearerToken(req.headers.authorization);
-    if (!token) throw new HttpError(401, "unauthorized", "Send Authorization: Bearer <token> from POST /v1/session.");
-    return verifyToken(token, config.tokenSecret);
+    if (!token) throw new HttpError(401, "unauthorized", "Send Authorization: Bearer <token>.");
+    return verify(token);
   }
 
   /** Aborts the provider call when the client goes away, so abandoned requests do not burn capacity. */
@@ -202,6 +195,7 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
   }
 
   async function session(req: IncomingMessage, res: ServerResponse) {
+    if (!config.legacySessions) throw new HttpError(410, "gone", "Anonymous sessions have ended. Sign in to continue.");
     limit(limiters.sessionsPerIp, clientIp(req, config.trustProxyHops));
     const body = await readJson(req, 4096);
     if (typeof body.client_id !== "string" || !UUID.test(body.client_id)) throw badRequest("`client_id` must be a UUID.");
@@ -226,13 +220,11 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
     return language.code;
   }
 
-  /** One provider call for a JSON translation; the result is cached for identical later requests. */
-  async function fetchTranslation(key: string, body: object, context: ResultContext, signal: AbortSignal): Promise<TranslateResponse> {
+  /** One provider call for a JSON translation. The result goes to the caller only; it is never kept. */
+  async function fetchTranslation(body: object, context: ResultContext, signal: AbortSignal): Promise<TranslateResponse> {
     const data = (await upstream.json(`${config.upstream.ai}/v1/translate`, { body, signal })) as Record<string, unknown>;
     if (typeof data.translation !== "string") throw new HttpError(502, "upstream_unavailable", "The AI service sent an unexpected answer.");
-    const result = Object.freeze(translateResult(data, data.translation, context));
-    if (cacheable(result)) caches.translations.set(key, result, resultBytes(key, result));
-    return result;
+    return Object.freeze(translateResult(data, data.translation, context));
   }
 
   const sseHeaders = (timing: RequestTiming) => ({
@@ -244,7 +236,7 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
     ...serverTiming(timing),
   });
 
-  async function translate(req: IncomingMessage, res: ServerResponse, claims: TokenClaims, ip: string, timing: RequestTiming) {
+  async function translate(req: IncomingMessage, res: ServerResponse, principal: Principal, ip: string, timing: RequestTiming) {
     const body = await readJson(req, 32 * 1024);
     const input = text(body.text, "text", 5000);
     const target = await translateCode(text(body.target, "target", 20), "target");
@@ -252,26 +244,30 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
     const source = sourceRaw && sourceRaw !== "auto" ? await translateCode(sourceRaw, "source") : undefined;
     const stream = (req.headers.accept ?? "").includes("text/event-stream");
     const upstreamBody = { text: input, target, ...(source ? { source } : {}) };
-    // Per client: a shared cache would let anyone confirm, by timing, that someone else translated an exact text.
-    const key = cacheKey([claims.sub, source ?? "auto", target, input]);
+    // Identifies identical requests from the same user that are in flight right now (a hash: never the text itself).
+    const key = cacheKey([principal.sub, source ?? "auto", target, input]);
     const codes = new Set((await catalog.languages()).filter((l) => l.translate).map((l) => l.code)); // cached catalog
     const context: ResultContext = { target, inputLength: input.length, codes };
     const signal = clientAbort(res);
 
     // Same language on both sides: nothing to translate. The provider answers 503 translation_unavailable for these
     // (82% of 50 audit calls), which reached users as an error; answer with the text itself, without a provider call.
-    let result = source === target ? Object.freeze({ translation: input, source, target, numbers_verified: true, characters: input.length }) : caches.translations.get(key);
+    let result: TranslateResponse | undefined;
     if (source === target) {
-      timing.cache = "hit";
-      timing.upstreamMs = 0;
-    } else if (result) {
-      timing.cache = "hit";
+      result = Object.freeze({ translation: input, source, target, numbers_verified: true, characters: input.length });
+      timing.cache = "skip";
       timing.upstreamMs = 0;
     } else if (!stream || translateFlights.has(key)) {
       // JSON requests, and streams that find an identical JSON call in flight, share one provider call.
-      timing.cache = translateFlights.has(key) ? "shared" : "miss";
-      if (timing.cache === "miss") spendChars(budgets.translateCharsPerClient, budgets.translateCharsPerIp, budgets.translateChars, "translate", claims, ip, input.length);
-      result = await timed(timing, () => translateFlights.run(key, signal, (shared) => fetchTranslation(key, upstreamBody, context, shared)));
+      const shared = translateFlights.has(key);
+      timing.cache = shared ? "shared" : "miss";
+      const refund = shared ? null : reserve(budgets.translateCharsPerClient, budgets.translateCharsPerIp, budgets.translateChars, "translate", principal, ip, input.length);
+      try {
+        result = await timed(timing, () => translateFlights.run(key, signal, (flight) => fetchTranslation(upstreamBody, context, flight)));
+      } catch (error) {
+        refund?.(error);
+        throw error;
+      }
     }
     if (result) {
       if (!stream) return sendJson(res, 200, result, serverTiming(timing));
@@ -282,10 +278,16 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
     }
 
     timing.cache = "miss";
-    spendChars(budgets.translateCharsPerClient, budgets.translateCharsPerIp, budgets.translateChars, "translate", claims, ip, input.length);
-    const response = await timed(timing, () =>
-      upstream.raw(`${config.upstream.ai}/v1/translate`, { body: { ...upstreamBody, stream: true }, signal, accept: "text/event-stream" }),
-    );
+    const refund = reserve(budgets.translateCharsPerClient, budgets.translateCharsPerIp, budgets.translateChars, "translate", principal, ip, input.length);
+    let response: Response;
+    try {
+      response = await timed(timing, () =>
+        upstream.raw(`${config.upstream.ai}/v1/translate`, { body: { ...upstreamBody, stream: true }, signal, accept: "text/event-stream" }),
+      );
+    } catch (error) {
+      refund(error);
+      throw error;
+    }
     res.writeHead(200, sseHeaders(timing));
     try {
       // The provider's SSE events already match the contract (delta / done); each event is forwarded as soon as it is complete.
@@ -299,12 +301,6 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
         const done = event.startsWith('data: {"done":true');
         ended = done || event === STREAM_ERROR;
         res.write(`${event}\n\n`);
-        if (done) {
-          // The final event carries the whole translation, rebuilt from contract fields, so it is safe to replay.
-          const { done: _, ...final } = JSON.parse(event.slice(6)) as TranslateResponse & { done: true };
-          const frozen = Object.freeze(final);
-          if (cacheable(frozen)) caches.translations.set(key, frozen, resultBytes(key, frozen));
-        }
       };
       // CRLF, CR and LF all end lines; a CR at the end of a chunk waits, its LF may be in the next one.
       const normalise = (text: string) => text.replace(/\r\n?/g, "\n");
@@ -323,7 +319,7 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
       if (!ended && !signal.aborted) forward(STREAM_ERROR);
     } catch (error) {
       if (!signal.aborted) {
-        log("warn", "translate stream interrupted", { error: (error as Error).message });
+        log("warn", "translate stream interrupted", { error: errorTag(error) });
         res.write(`event: error\ndata: ${JSON.stringify(errorBody("upstream_unavailable", "The translation stream was interrupted."))}\n\n`);
       }
     }
@@ -337,9 +333,9 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
     sendJson(res, 200, { data: code ? all.filter((v) => v.languages.includes(code)) : all });
   }
 
-  async function tts(req: IncomingMessage, res: ServerResponse, claims: TokenClaims, ip: string, timing: RequestTiming) {
+  async function tts(req: IncomingMessage, res: ServerResponse, principal: Principal, ip: string, timing: RequestTiming) {
     limit(limiters.ttsPerIp, ip);
-    limit(limiters.ttsPerClient, claims.sub);
+    limit(limiters.ttsPerClient, principal.sub);
     const body = await readJson(req, 32 * 1024);
     const input = text(body.text, "text", 4000);
     const languageCode = text(body.language, "language", 20);
@@ -367,55 +363,41 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
       ...(length ? { "Content-Length": length } : {}),
       ...serverTiming(timing),
     });
-    // Everything that shapes the audio: voice, format, language and, for the design voice, its instructions.
-    const key = cacheKey([claims.sub, voice, format, language.code, upstreamBody]); // per client, as for translations
-    const hit = caches.speech.get(key);
-    if (hit) {
-      timing.cache = "hit";
-      timing.upstreamMs = 0;
-      res.writeHead(200, { ...audioHeaders(String(hit.body.length)), "Content-Type": hit.contentType, "X-Voice": hit.voice });
-      res.end(hit.body);
-      return;
-    }
-
     timing.cache = "miss";
-    spendChars(budgets.ttsCharsPerClient, budgets.ttsCharsPerIp, budgets.ttsChars, "tts", claims, ip, input.length);
+    const refund = reserve(budgets.ttsCharsPerClient, budgets.ttsCharsPerIp, budgets.ttsChars, "tts", principal, ip, input.length);
     const route = format === "wav" ? "/tts" : "/v1/audio/speech";
     const signal = clientAbort(res);
-    const response = await timed(timing, () =>
-      upstream.raw(`${config.upstream.tts}${route}`, {
-        body: upstreamBody,
-        // The design voice (VoxCPM2) loads on demand and can take ~35 s on a cold start.
-        timeoutMs: design ? 90_000 : 30_000,
-        signal,
-        accept: format === "wav" ? "audio/wav" : "audio/mpeg",
-      }),
-    );
+    let response: Response;
+    try {
+      response = await timed(timing, () =>
+        upstream.raw(`${config.upstream.tts}${route}`, {
+          body: upstreamBody,
+          // The design voice (VoxCPM2) loads on demand and can take ~35 s on a cold start.
+          timeoutMs: design ? 90_000 : 30_000,
+          signal,
+          accept: format === "wav" ? "audio/wav" : "audio/mpeg",
+        }),
+      );
+    } catch (error) {
+      refund(error);
+      throw error;
+    }
     // A provider error page or JSON with status 200 must not reach clients labelled as audio.
     const providerType = response.headers.get("content-type");
     if (providerType && !/^(audio\/|application\/octet-stream)/i.test(providerType)) {
       log("warn", "provider sent non-audio speech", { content_type: providerType.slice(0, 40) });
       await response.body?.cancel();
-      throw new HttpError(502, "upstream_unavailable", "The speech service sent an unexpected answer.");
+      const error = new HttpError(502, "upstream_unavailable", "The speech service sent an unexpected answer.");
+      refund(error);
+      throw error;
     }
     res.writeHead(200, audioHeaders(response.headers.get("content-length")));
-    // Each chunk goes to the client as it arrives (no buffering); a copy is kept only while the audio is small enough.
-    let kept: Uint8Array[] | null = [];
-    let size = 0;
+    // Each chunk goes to the client as it arrives; nothing is buffered or kept after the response.
     for await (const chunk of response.body ?? []) {
       // Backpressure: a slow reader pauses the provider stream instead of making the gateway buffer the whole audio.
       if (!res.write(chunk)) await once(res, "drain", { signal });
-      size += chunk.byteLength;
-      if (kept && size <= MAX_CACHED_AUDIO_BYTES) kept.push(chunk);
-      else kept = null;
     }
     res.end();
-    // Reached only when the provider stream completed (an abort or a broken stream throws above).
-    // Keep only real, complete audio: an audio content type and, when the provider declared it, the full length.
-    const declared = Number(response.headers.get("content-length") ?? NaN);
-    const complete = Number.isNaN(declared) || declared === size;
-    const isAudio = (response.headers.get("content-type") ?? "audio/").startsWith("audio/");
-    if (kept && size > 0 && complete && isAudio) caches.speech.set(key, { body: Buffer.concat(kept, size), contentType, voice }, size + key.length * 2 + 256);
   }
 
   return async function handle(req: IncomingMessage, res: ServerResponse, timing: RequestTiming): Promise<void> {
@@ -433,19 +415,19 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
     const ip = clientIp(req, config.trustProxyHops);
     // Before authentication: a flood of bad tokens is throttled per address like any other traffic.
     limit(limiters.requestsPerIp, ip);
-    const claims = authenticate(req);
-    limit(limiters.requestsPerClient, claims.sub);
+    const principal = await authenticate(req);
+    limit(limiters.requestsPerClient, principal.sub);
     switch (route) {
       case "GET /v1/languages": {
         const data = await timed(timing, () => catalog.languages()); // 0 ms while the catalog is warm
         return sendJson(res, 200, { data }, serverTiming(timing));
       }
       case "POST /v1/translate":
-        return translate(req, res, claims, ip, timing);
+        return translate(req, res, principal, ip, timing);
       case "GET /v1/tts/voices":
         return voices(url, res);
       case "POST /v1/tts":
-        return tts(req, res, claims, ip, timing);
+        return tts(req, res, principal, ip, timing);
       default:
         throw new HttpError(404, "not_found", "No such route.");
     }

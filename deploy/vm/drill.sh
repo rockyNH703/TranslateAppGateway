@@ -32,15 +32,26 @@ bash "$here/deploy.sh" staging "$A"
 # Budgets persist across restarts (that is drill (c)), so a drill run within the hour of an earlier one would start
 # with an exhausted budget. Start from a clean window: STAGING data only (this script refuses prod).
 docker stop "$PROJECT-gateway" >/dev/null
-docker exec "$PROJECT-postgres" psql -U translateapp -d translateapp -qc "DELETE FROM budget_windows" >/dev/null
+docker exec "$PROJECT-postgres" psql -U translateapp -d translateapp -qc "DELETE FROM gw.budget_windows" >/dev/null
 docker start "$PROJECT-gateway" >/dev/null
 wait_healthy || die "staging gateway did not come back after the budget reset"
 
-# (a) real-database selfcheck
+set +e # from here on a failed check is reported, not fatal
+
+# (a) real-database selfcheck, then least privilege seen from the database side
 docker exec "$PROJECT-gateway" node src/selfcheck.ts >/dev/null; result $? "a selfcheck"
+# As gw_rw over the container's local socket (the image trusts local connections, so no password is handled here).
+for schema in gw public; do
+  out=$(docker exec "$PROJECT-postgres" psql -X -q -v ON_ERROR_STOP=1 -U gw_rw -d translateapp \
+    -c 'BEGIN' -c "CREATE TABLE $schema.drill_probe (x int)" -c 'ROLLBACK' 2>&1)
+  grep -q 'permission denied' <<<"$out"; result $? "a gw_rw cannot create tables in $schema"
+done
+edge "http://127.0.0.1:$EDGE_PORT/readyz" >/dev/null # readiness pings the DB, so the gateway holds a connection now
+users=$(docker exec "$PROJECT-postgres" psql -X -U translateapp -d translateapp -At -c \
+  "SELECT DISTINCT usename FROM pg_stat_activity WHERE application_name = 'translateapp-gateway'")
+[ "$users" = gw_rw ]; result $? "a gateway connects only as gw_rw (${users:-no connection})"
 
 # (b) database down: API still serves, readiness says so, recovers
-set +e
 docker stop "$PROJECT-postgres" >/dev/null
 t=$(token); [ "$(translate "$t")" = 200 ]; result $? "b translate 200 while the DB is down"
 [ "$(edge "http://127.0.0.1:$EDGE_PORT/readyz")" = 503 ]; result $? "b readyz 503 while the DB is down"

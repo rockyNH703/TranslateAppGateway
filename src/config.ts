@@ -1,3 +1,4 @@
+import { hkdfSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 export interface Limits {
@@ -24,12 +25,25 @@ export interface Limits {
   ttsCharsPerClientPerHour: number;
 }
 
+/** Verification of the auth service's tokens (Ed25519 JWTs, keys from its JWKS); null = not configured yet. */
+export interface AuthConfig {
+  jwksUrl: string;
+  issuer: string;
+  audience: string;
+}
+
 export interface Config {
   port: number;
   host: string;
   ollalinkKey: string;
+  /** Signs legacy anonymous sessions only. */
   tokenSecret: Buffer;
+  /** Keys the address and client fingerprints in logs and budgets; derived, so it never equals the token secret. */
+  logKey: Buffer;
   tokenTtlSeconds: number;
+  /** Legacy anonymous HS256 sessions (POST /v1/session): on during the P1 transition, off once accounts are mandatory. */
+  legacySessions: boolean;
+  auth: AuthConfig | null;
   /** Postgres for budgets that survive restarts and audit counts; null = in-memory only (dev, tests). */
   databaseUrl: string | null;
   allowedOrigins: Set<string>;
@@ -79,6 +93,34 @@ function upstreamUrl(env: Env, name: string, fallback: string, secure: "https:" 
   throw new Error(`${name} must use ${secure.slice(0, -1)}:// because the partner key travels with every request`);
 }
 
+function bool(env: Env, name: string, fallback: boolean): boolean {
+  const raw = env[name]?.trim().toLowerCase();
+  if (!raw) return fallback;
+  if (raw === "true" || raw === "1") return true;
+  if (raw === "false" || raw === "0") return false;
+  throw new Error(`${name} must be true or false`);
+}
+
+/** The JWKS must come over TLS (it decides who is signed in), except from a local or compose-internal host in tests and dev. */
+function authConfig(env: Env): AuthConfig | null {
+  const jwksUrl = env.AUTH_JWKS_URL?.trim();
+  if (!jwksUrl) return null;
+  let url: URL;
+  try {
+    url = new URL(jwksUrl);
+  } catch {
+    throw new Error("AUTH_JWKS_URL must be a URL");
+  }
+  const internal = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) || !url.hostname.includes(".");
+  const insecureAllowed = env.ALLOW_INSECURE_UPSTREAM?.trim() === "true" || internal;
+  if (url.protocol !== "https:" && !(url.protocol === "http:" && insecureAllowed)) {
+    throw new Error("AUTH_JWKS_URL must use https:// (http:// only for a local or compose-internal host)");
+  }
+  const issuer = env.AUTH_ISSUER?.trim();
+  if (!issuer) throw new Error("AUTH_ISSUER is required with AUTH_JWKS_URL");
+  return { jwksUrl, issuer, audience: env.AUTH_AUDIENCE?.trim() || "verba-gateway" };
+}
+
 /** Reads and validates all configuration once at startup; a bad value stops the process with a clear message. */
 export function loadConfig(env: Env = process.env): Config {
   const tokenSecret = secret(env, "GATEWAY_TOKEN_SECRET");
@@ -88,11 +130,17 @@ export function loadConfig(env: Env = process.env): Config {
     .split(",")
     .map((o) => o.trim())
     .filter(Boolean);
+  const auth = authConfig(env);
+  const legacySessions = bool(env, "LEGACY_SESSIONS", true);
+  if (!legacySessions && !auth) throw new Error("LEGACY_SESSIONS=false needs AUTH_JWKS_URL, or no request could ever be authenticated");
   return {
     port: int(env, "PORT", 8787, 0, 65535),
     host: env.HOST?.trim() || "0.0.0.0",
     ollalinkKey: partnerKey(env),
     tokenSecret: Buffer.from(tokenSecret, "utf8"),
+    logKey: Buffer.from(hkdfSync("sha256", tokenSecret, "", "verba/log-fingerprint/v1", 32)),
+    legacySessions,
+    auth,
     databaseUrl: databaseUrl || null,
     tokenTtlSeconds: int(env, "TOKEN_TTL_SECONDS", 900, 60, 86_400),
     allowedOrigins: new Set(origins),

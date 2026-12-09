@@ -53,12 +53,12 @@ services:
       ALLOWED_ORIGINS: https://${PUBLIC_HOST}${LEGACY_ORIGINS:-},tauri://localhost,http://tauri.localhost # LEGACY_ORIGINS: hostname move (lib.sh)
       OLLALINK_API_KEY_FILE: /run/secrets/ollalink_api_key
       GATEWAY_TOKEN_SECRET_FILE: /run/secrets/gateway_token_secret
-      DATABASE_URL_FILE: /run/secrets/database_url
-      NODE_OPTIONS: --max-old-space-size=128 # heap + 32 MB audio cache + buffers stay under mem_limit 256m
+      DATABASE_URL_FILE: /run/secrets/gateway_database_url # least-privilege role gw_rw (migrations/001), not the owner
+      NODE_OPTIONS: --max-old-space-size=128 # heap + buffers stay under mem_limit 256m (no content caches: privacy)
     env_file:
       - path: ${ETC_DIR:?}/gateway.env # optional tuning: rate limits and spend caps (names in INFRASTRUCTURE.md)
         required: false
-    secrets: [ollalink_api_key, gateway_token_secret, database_url]
+    secrets: [ollalink_api_key, gateway_token_secret, gateway_database_url]
     tmpfs: [/tmp]
     mem_limit: 256m
     memswap_limit: 256m
@@ -111,6 +111,8 @@ services:
 secrets:
   ollalink_api_key: { file: "${ETC_DIR}/secrets/ollalink_api_key" }        # uid 1000 (node)
   gateway_token_secret: { file: "${ETC_DIR}/secrets/gateway_token_secret" } # uid 1000
+  gateway_database_url: { file: "${ETC_DIR}/secrets/gateway_database_url" } # uid 1000, role gw_rw
+  # Owner login, unused by this release: older releases (rollback) mount it from their own compose file. Never delete.
   database_url: { file: "${ETC_DIR}/secrets/database_url" }                 # uid 1000
   db_password: { file: "${ETC_DIR}/secrets/db_password" }                   # uid 999 (postgres)
 

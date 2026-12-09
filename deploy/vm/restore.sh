@@ -26,7 +26,9 @@ docker run -d --name "$check" --label app=translateapp --pull never --network no
   "$image" >/dev/null
 # TCP readiness: the entrypoint's temporary init server listens only on the socket.
 for _ in $(seq 1 45); do docker exec "$check" pg_isready -h 127.0.0.1 -U translateapp >/dev/null 2>&1 && break; sleep 2; done
-docker exec -i "$check" pg_restore -h 127.0.0.1 -U translateapp -d translateapp --no-owner --exit-on-error <"$dump"
+# --no-privileges: the throwaway server has no gw_rw role for the dump's GRANTs (the --apply path keeps them).
+docker exec -i "$check" pg_restore -h 127.0.0.1 -U translateapp -d translateapp --no-owner --no-privileges \
+  --exit-on-error <"$dump"
 docker exec "$check" psql -h 127.0.0.1 -U translateapp -d translateapp -At -c \
   "select relname || ' ' || n_live_tup from pg_stat_user_tables order by relname"
 log "restore check passed for $dump"

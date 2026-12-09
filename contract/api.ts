@@ -100,6 +100,10 @@ export type ErrorCode =
   | "upstream_unavailable"
   | "upstream_timeout"
   | "not_found"
+  /** 410 from POST /v1/session once anonymous sessions are switched off (accounts are required). */
+  | "gone"
+  /** 503: the gateway could not load the auth service's signing keys yet; retry after Retry-After. */
+  | "auth_unavailable"
   | "internal_error";
 
 /** Every HTTP error. 429 and 503 also carry a Retry-After header (seconds). */

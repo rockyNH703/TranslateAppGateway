@@ -375,7 +375,10 @@ describe("audit 2026-12-09 regressions", () => {
     const saved: Array<{ name: string; key: string }> = [];
     const store = {
       loadBudgets: async () => [],
-      saveBudgets: async (rows: Array<{ name: string; key: string }>) => void saved.push(...rows),
+      addBudgets: async (rows: Array<{ name: string; key: string; windowStart: number; delta: number }>) => {
+        saved.push(...rows);
+        return rows.map((r) => ({ name: r.name, key: r.key, windowStart: r.windowStart, used: r.delta }));
+      },
       addEvents: async () => undefined,
       purge: async () => undefined,
       ping: async () => undefined,

@@ -3,7 +3,8 @@ import type { Duplex } from "node:stream";
 import { type RawData, type WebSocket as ClientSocket, WebSocketServer } from "ws";
 import { ASR_CLOSE, ASR_LIMITS, type AsrServerMessage } from "../contract/api.ts";
 import { createAsrPool } from "./asrPool.ts";
-import { type TokenClaims, verifyToken } from "./auth.ts";
+import type { Authenticate, Principal } from "./auth.ts";
+import { errorTag, HttpError } from "./errors.ts";
 import type { Catalog } from "./catalog.ts";
 import { isIP } from "node:net";
 import type { Config } from "./config.ts";
@@ -21,6 +22,7 @@ interface Deps {
   /** Counts a rejected connection for the security-event store. */
   audit?: (reason: string, ipFingerprint: string) => void;
   log: Logger;
+  authenticate: Authenticate;
   openUpstream?: OpenUpstream;
 }
 
@@ -45,7 +47,8 @@ function reject(socket: Duplex, status: number, reason: string): void {
 }
 
 /** Realtime speech-to-text: authenticates the client, then relays PCM16 audio to OllaLink and normalised events back. */
-export function createAsrRelay({ config, catalog, connectsPerClient, connectsPerIp, log, audit, openUpstream = defaultOpenUpstream }: Deps) {
+export function createAsrRelay({ config, catalog, connectsPerClient, connectsPerIp, log: baseLog, authenticate, audit, openUpstream = defaultOpenUpstream }: Deps) {
+  const log = baseLog;
   const wss = new WebSocketServer({
     noServer: true,
     maxPayload: 64 * 1024,
@@ -54,7 +57,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
   const perClient = new Map<string, number>();
   const perIp = new Map<string, number>(); // open sockets, authenticated or not
   let active = 0;
-  const tag = (ip: string) => fingerprint(config.tokenSecret, ip);
+  const tag = (ip: string) => fingerprint(config.logKey, ip);
   // Filled by warm() (the server calls it once listening; tests do not), then after every session.
   const pool =
     config.limits.asrWarmPool > 0
@@ -76,10 +79,12 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
     return info.asr.locale;
   }
 
-  function run(client: ClientSocket, preAuth: TokenClaims | null, requestedLanguage: string | null, ip: string): void {
+  function run(client: ClientSocket, preAuth: Principal | null, requestedLanguage: string | null, ip: string, requestId: string | undefined): void {
+    // Session events arrive outside the upgrade request's async context: carry its ID explicitly.
+    const log: Logger = (level, message, fields = {}) => baseLog(level, message, requestId ? { ...fields, request_id: requestId } : fields);
     perIp.set(ip, (perIp.get(ip) ?? 0) + 1);
     // Without a listener, a protocol error (e.g. a frame over maxPayload) is an unhandled 'error' that kills the process.
-    client.on("error", (error) => log("warn", "asr client protocol error", { error: error.message, ip: tag(ip) }));
+    client.on("error", (error) => log("warn", "asr client protocol error", { error: errorTag(error), ip: tag(ip) }));
     const send = (message: AsrServerMessage) => {
       if (client.readyState === client.OPEN) client.send(JSON.stringify(message));
     };
@@ -88,7 +93,8 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
       if (client.readyState === client.OPEN) client.close(code, reason);
     };
 
-    let claims: TokenClaims | null = null;
+    let claims: Principal | null = null;
+    let authPending = false;
     let upstream: WebSocket | null = null;
     let upstreamReady = false;
     let readySent = false;
@@ -221,13 +227,13 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
       try {
         upstream = pooled ?? openUpstream(config.upstream.asrWs, config.ollalinkKey);
       } catch (error) {
-        log("error", "asr provider connect failed", { error: (error as Error).message });
+        log("error", "asr provider connect failed", { error: errorTag(error) });
         return fail(ASR_CLOSE.upstream, { type: "error", code: "upstream_unavailable", message: "The speech service is unavailable." }, "upstream_failed");
       }
       providerOpenedAt = Date.now();
       // An unhandled `error` event (refused, TLS or upgrade failure) would crash the whole process; `onclose` follows
       // it and ends this session cleanly.
-      upstream.onerror = (event) => log("warn", "asr provider socket error", { error: (event as { message?: string }).message });
+      upstream.onerror = () => log("warn", "asr provider socket error");
       upstream.onmessage = (event) => {
         let message: Record<string, unknown>;
         try {
@@ -280,7 +286,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
       if (!languagePending) startProviderSession(); // otherwise setLanguage starts it when the lookup ends
     };
 
-    const authorise = (token: TokenClaims) => {
+    const authorise = (token: Principal) => {
       clearTimeout(authTimer);
       const wait = connectsPerClient.take(token.sub);
       if (wait > 0) return fail(ASR_CLOSE.policy, { type: "error", code: "rate_limited", message: `Too many sessions. Retry in ${wait} s.` }, "rate_limited");
@@ -297,7 +303,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
       lastAudioAt = Date.now();
       windowStartedAt = lastAudioAt;
       windowBytes = 0;
-      log("info", "asr session start", { platform: token.plt, active });
+      log("info", "asr session start", { kind: token.kind, platform: token.plt, active });
       // The provider handshake (TLS + WebSocket + session.created) and the language lookup run in parallel.
       languagePending = true;
       openProvider();
@@ -334,12 +340,18 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
       }
       switch (message.type) {
         case "auth":
-          if (claims) return;
-          try {
-            authorise(verifyToken(String(message.token ?? ""), config.tokenSecret));
-          } catch {
-            fail(ASR_CLOSE.policy, { type: "error", code: "unauthorized", message: "Invalid or expired session token." }, "unauthorized");
-          }
+          if (claims || authPending) return;
+          authPending = true;
+          authenticate(String(message.token ?? "")).then(
+            (principal) => {
+              authPending = false;
+              if (client.readyState === client.OPEN && !claims) authorise(principal);
+            },
+            () => {
+              authPending = false;
+              fail(ASR_CLOSE.policy, { type: "error", code: "unauthorized", message: "Invalid or expired session token." }, "unauthorized");
+            },
+          );
           return;
         case "audio":
           if (typeof message.audio === "string" && message.audio.length > 0 && message.audio.length % 4 === 0 && message.audio.length <= Math.ceil(ASR_LIMITS.maxFrameBytes / 3) * 4 && BASE64.test(message.audio)) forwardAudio(message.audio, Math.floor((message.audio.length * 3) / 4));
@@ -361,7 +373,7 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
       try {
         onMessage(data, isBinary);
       } catch (error) {
-        log("error", "asr message handling failed", { error: (error as Error)?.message, ip: tag(ip) });
+        log("error", "asr message handling failed", { error: errorTag(error), ip: tag(ip) });
         fail(ASR_CLOSE.upstream, { type: "error", code: "upstream_unavailable", message: "Something went wrong." }, "internal_error");
       }
     });
@@ -417,16 +429,21 @@ export function createAsrRelay({ config, catalog, connectsPerClient, connectsPer
       if ((perIp.get(ip) ?? 0) >= config.limits.asrSocketsPerIp) return refuse(429, "Too Many Requests", "socket_limit");
       const offered = String(req.headers["sec-websocket-protocol"] ?? "").split(",").map((p) => p.trim());
       const bearer = offered.find((p) => p.startsWith("bearer."))?.slice("bearer.".length) ?? null;
-      let claims: TokenClaims | null = null;
-      if (bearer) {
-        try {
-          claims = verifyToken(bearer, config.tokenSecret);
-        } catch {
-          return refuse(401, "Unauthorized", "token");
-        }
-      }
       const language = url.searchParams.get("language");
-      wss.handleUpgrade(req, socket, head, (client) => run(client, claims, language, ip));
+      const requestId = typeof req.headers["x-request-id"] === "string" ? req.headers["x-request-id"] : undefined;
+      const accept = (principal: Principal | null) => {
+        if (socket.destroyed) return; // the client left while its token was being checked
+        wss.handleUpgrade(req, socket, head, (client) => run(client, principal, language, ip, requestId));
+      };
+      if (!bearer) {
+        accept(null);
+        return true;
+      }
+      authenticate(bearer).then(accept, (error: unknown) => {
+        if (socket.destroyed) return;
+        if (error instanceof HttpError && error.status === 503) refuse(503, "Service Unavailable", "auth_unavailable");
+        else refuse(401, "Unauthorized", "token");
+      });
       return true;
     },
     close(): void {

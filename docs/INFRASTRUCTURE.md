@@ -40,7 +40,7 @@ translateapp-postgres (dedicated; spend budgets + aggregated security events)
 | `/opt/translateapp/.env` | active release (`RELEASE`, `EDGE_PORT`, `PUBLIC_HOST`, paths); `.env.previous` for rollback |
 | `/opt/translateapp/bin/` | scripts of the live release (used by the timers) |
 | `/etc/translateapp/` (0700 root) | `deploy.conf` (PUBLIC_HOST), `gateway.env` (optional limit tuning), `alert.env` (optional), `cloudflared.env` (tunnel token, 0600) |
-| `/etc/translateapp/secrets/` | `ollalink_api_key`, `gateway_token_secret`, `database_url` (0400 uid 1000), `db_password` (0400 uid 999) |
+| `/etc/translateapp/secrets/` | `ollalink_api_key`, `gateway_token_secret`, `gateway_database_url` (gw_rw), `database_url` (owner; older releases only) (0400 uid 1000), `db_password` (0400 uid 999), `gw_db_password` (0400 root) |
 | `/var/backups/translateapp/` (0700) | nightly `pg_dump -Fc`, 7 days |
 | Staging | same layout under `translateapp-staging` |
 
@@ -108,11 +108,19 @@ silence included, so this only ends sockets that hold a provider place with toke
 Gateway heap capped with `NODE_OPTIONS=--max-old-space-size=128` (container limit 256 MB; the 32 MB audio cache and buffers live outside the heap).
 
 ## 8. Database
-Dedicated Postgres in `translateapp-postgres`, database/role `translateapp`, volume `translateapp_pgdata`, network
-`backend` (internal). Stores hourly spend budgets and aggregated security events (hour, kind, IP fingerprint): bounded
-size. Per-address and per-client budget rows are keyed by the same keyed fingerprint (HMAC, 12 hex), never the raw address
-or client id (audit 2026-12-09; rows older than a day are purged). The role is still the database superuser: a
-least-privilege DML-only role is an open hardening item. `shared_buffers 32MB`, `max_connections 20`, `max_wal_size 64MB`. Only the gateway connects. If the DB is down the
+Dedicated Postgres in `translateapp-postgres`, database and owner role `translateapp` (superuser), volume
+`translateapp_pgdata`, network `backend` (internal). Stores hourly spend budgets and aggregated security events (hour,
+kind, IP fingerprint): bounded size. Per-address and per-client budget rows are keyed by the same keyed fingerprint (HMAC,
+12 hex), never the raw address or client id (audit 2026-12-09; rows older than a day are purged).
+Least privilege (P1, 2026-12-09): tables live in schema `gw` (`gw.budget_windows`, `gw.security_events`,
+`gw.schema_migrations`). The gateway connects as `gw_rw` (secret `gateway_database_url`): SELECT/INSERT/UPDATE/DELETE on
+those tables only, no DDL, no temp tables, no other schema, connection limit 10; it runs no DDL and refuses a schema older
+than it needs. `deploy.sh` applies `deploy/vm/migrations/*.sql` (idempotent, one transaction each, lock_timeout 10 s) as the
+owner inside the container after the pre-deploy backup and before the new gateway starts, then sets `gw_rw` LOGIN and its
+password from `gw_db_password` over stdin; a failed migration rolls back. `deploy.sh` and `secrets-init.sh` create the two
+`gw_rw` secrets when missing (never overwritten). Rollback: an older release still mounts the owner `database_url` (never
+delete it) and recreates empty tables in `public` at start-up, so budgets restart from zero (the `gw` rows stay; a
+later forward deploy uses them again). `shared_buffers 32MB`, `max_connections 20`, `max_wal_size 64MB`. Only the gateway connects. If the DB is down the
 gateway keeps serving with in-memory budgets and `/readyz` returns 503 (deploys refuse to switch to an unready release).
 
 ## 9. Environment variables (names only)
@@ -146,9 +154,10 @@ Host firewall is off today (ufw inactive); everything except SSH binds loopback,
 `/etc/translateapp/deploy.conf` with `PUBLIC_HOST=translate.namahos.com`, `deploy/vm/preflight.sh prod` must pass.
 3. From the workstation: `deploy/vm/push.sh prod` (packs committed code, builds the web
 app, uploads, runs `deploy.sh`: lock → backup window / disk (≥ 5.5e9 B) / memory / port checks → snapshot → build image
-(nice) → DB backup → switch `.env` → `up -d` → wait for `/healthz` + `/readyz` → auto-rollback on failure → prune old
+(nice) → DB backup → switch `.env` → Postgres up → migrations + `gw_rw` login → `up -d` → wait for `/healthz` + `/readyz` → auto-rollback on failure → prune old
 TranslateApp releases → compare snapshot). After health, `node src/selfcheck.ts` runs inside the gateway against the real
-database; a failure rolls back too. 4. First time: `deploy/vm/install-units.sh prod` (timers, tunnel).
+database (shared budget windows, events, purge; login is `gw_rw` and CREATE TABLE fails with 42501); a failure rolls
+back too. 4. First time: `deploy/vm/install-units.sh prod` (timers, tunnel).
 npm shortcuts in the gateway repo: `npm run deploy:translate` (= push.sh prod; the web build is same-origin, so no hostname is needed),
 `deploy:translate:staging`, `preflight:translate`, `status:translate`, `rollback:translate`, `backup:translate`,
 `restore:translate -- <dump>`, `backups:pull:translate`, `validate:deploy` (the VM ones run `/opt/translateapp/bin/*.sh`
@@ -158,7 +167,8 @@ Staging has no tunnel or tunnel-sync: write `PUBLIC_HOST=staging.invalid` (any v
 `/etc/translateapp-staging/deploy.conf` by hand; the drill sends that Host header.
 **Staging drill** (owner approval, one session under the lock): set `TRANSLATE_CHARS_PER_HOUR=40` in
 `/etc/translateapp-staging/gateway.env`, upload two releases with `push.sh staging`, then on the VM
-`deploy/vm/drill.sh staging <A> <B>`: (a) DB selfcheck, (b) DB down → API 200 + `/readyz` 503 → recovers, (c) spend
+`deploy/vm/drill.sh staging <A> <B>`: (a) DB selfcheck, `gw_rw` cannot create tables in `gw`/`public`, the gateway's
+connections are all `gw_rw`, (b) DB down → API 200 + `/readyz` 503 → recovers, (c) spend
 survives a gateway restart (503), (d) 413 / unknown Host / CF header, (e) backup + restore check, (f) deploy B → rollback
 to A → forward, (g) other apps unchanged. Tear down afterwards with an explicit `-p translateapp-staging`.
 
@@ -169,7 +179,7 @@ to A → forward, (g) other apps unchanged. Tear down afterwards with an explici
 ## 14. Backup and recovery
 Nightly `translateapp-backup.timer` → `backup.sh prod` (`pg_dump -Fc`, verified with `pg_restore --list`, 7 days,
 disk-floor guarded); also before every deploy. Restore test: `restore.sh prod <dump>` restores into a throwaway
-network-less container and prints table row counts. Real restore: `restore.sh prod <dump> --apply` (backs up first).
+network-less container (`--no-privileges`: it has no `gw_rw` role) and prints table row counts. Real restore: `restore.sh prod <dump> --apply` (backs up first).
 Secrets are not in the dumps; keep an offline copy of `/etc/translateapp/secrets` (owner). Off-VM copies: run
 `npm run backups:pull:translate` (pull-backups.sh) on the workstation: newest dumps to `F:/translateapp-backups/<project>`,
 SHA-256 verified.
@@ -177,7 +187,8 @@ SHA-256 verified.
 ## 15. Monitoring and logging
 `translateapp-healthcheck.timer` every minute: edge `/healthz` + `/readyz`, container health, disk floor → journal
 (`journalctl -t translateapp`) and `ALERT_WEBHOOK_URL`. Container logs: `docker logs translateapp-<svc>` (JSON; the edge log
-has no query strings or WebSocket token). Gateway logs keyed IP fingerprints, "budget exhausted", provider 401/403. Each gateway `request` line has `ms` (gateway
+has no query strings or WebSocket token). Each edge line has `request_id`, sent to the gateway as `X-Request-Id` on `/v1/`
+and `/v1/asr/realtime` (a client-sent id is replaced). Request bodies (≤ 64 KB) stay in nginx memory, never in temp files. Gateway logs keyed IP fingerprints, "budget exhausted", provider 401/403. Each gateway `request` line has `ms` (gateway
 total) and, for provider routes, `upstream_ms` (provider: whole answer for JSON, time to first byte for SSE/audio) and
 `cache` (`hit`/`shared`/`miss`): gateway processing = `ms - upstream_ms`; cache hit rate = hits / (hits + misses). The
 edge log's `upstream_ms` is the gateway's total as nginx saw it. `asr session end` carries `ready_ms` (WebSocket open to

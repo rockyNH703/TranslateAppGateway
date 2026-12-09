@@ -4,7 +4,7 @@
 import { createHmac } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { type CryptoKey, exportJWK, generateKeyPair, type JWK, SignJWT } from "jose";
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { WebSocketServer } from "ws";
 import { createApp } from "../src/app.ts";
 import { createJwtVerifier } from "../src/jwt.ts";
@@ -291,6 +291,34 @@ describe("verification cost", () => {
     await expect(verifier.verify(tampered)).rejects.toMatchObject({ status: 401 });
     const forged = `${h}.${Buffer.from(JSON.stringify({ sub: "admin", sid: "s", iss: ISSUER, aud: AUDIENCE, iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 300 })).toString("base64url")}.${sig}`;
     await expect(verifier.verify(forged)).rejects.toMatchObject({ status: 401 });
+    verifier.close();
+  });
+
+  it("never serves a cached token past the maximum token age, even when its exp is later", async () => {
+    const start = Date.now();
+    vi.useFakeTimers({ toFake: ["Date"], now: start });
+    try {
+      const verifier = createJwtVerifier({ jwksUrl: "http://auth.test/jwks", issuer: ISSUER, audience: AUDIENCE }, fakeFetch, () => {});
+      const now = Math.floor(start / 1000);
+      const token = await jwt({ iat: now - 1190, exp: now + 3600 }); // 19 min 50 s old, valid for another hour
+      expect((await verifier.verify(token)).sub).toBe("user-1");
+      vi.setSystemTime(start + 60_000); // now 20 min 50 s old: over the 20 min maximum age
+      await expect(verifier.verify(token)).rejects.toMatchObject({ status: 401 });
+      verifier.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("stops accepting cached tokens of a signing key that was removed from the JWKS", async () => {
+    jwks = { keys: [keys.a.jwk] };
+    const verifier = createJwtVerifier({ jwksUrl: "http://auth.test/jwks", issuer: ISSUER, audience: AUDIENCE }, fakeFetch, () => {});
+    const old = await jwt({}, "a");
+    expect((await verifier.verify(old)).sub).toBe("user-1");
+    jwks = { keys: [keys.b.jwk] }; // key a rotated out (e.g. compromised)
+    expect((await verifier.verify(await jwt({}, "b"))).sub).toBe("user-1"); // the unknown kid triggers the reload
+    await expect(verifier.verify(old)).rejects.toMatchObject({ status: 401 });
+    jwks = { keys: [keys.a.jwk] };
     verifier.close();
   });
 });

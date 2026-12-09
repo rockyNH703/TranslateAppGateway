@@ -20,7 +20,7 @@ const FETCH_TIMEOUT_MS = 3_000;
 const MAX_JWKS_BYTES = 64 * 1024;
 const REFRESH_MS = 10 * 60_000;
 const UNKNOWN_KID_COOLDOWN_MS = 30_000;
-const MAX_TOKEN_AGE = "20m"; // tokens live 5 minutes; anything older was issued with a wrong clock or replayed
+const MAX_TOKEN_AGE_S = 20 * 60; // tokens live 5 minutes; anything older was issued with a wrong clock or replayed
 const MAX_SUBJECT_CHARS = 256;
 const MAX_VERIFIED_TOKENS = 10_000; // ~5 min of tokens for thousands of users; each entry is a few hundred bytes
 
@@ -54,9 +54,11 @@ export function createJwtVerifier(auth: AuthConfig, fetchImpl: typeof fetch, log
   let inflight: Promise<void> | null = null;
   let lastTriggered = -Infinity;
   // Ed25519 verification costs ~1 ms in Node's WebCrypto, and a client reuses its token for its whole life. The exact
-  // token string maps to its verified claims until it expires: a tampered or different token never matches. Credentials
-  // only (account and session ids), never request content. Keys of a rotated-out signer stop verifying new tokens at once.
-  const verified = new Map<string, VerifiedJwt>();
+  // token string maps to its verified claims until min(exp, iat + maximum age): a tampered or different token never
+  // matches. When a key leaves the JWKS (rotated out or compromised), every cached token it signed is dropped at once.
+  // Credentials only (account and session ids), never request content. The cache only skips the signature work: any
+  // per-request check (the P2 session-revocation lookup) must still run after it on every request.
+  const verified = new Map<string, { result: VerifiedJwt; until: number; kid: string }>();
 
   async function load(): Promise<void> {
     const response = await fetchImpl(auth.jwksUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), redirect: "error", headers: { Accept: "application/json" } });
@@ -66,6 +68,8 @@ export function createJwtVerifier(auth: AuthConfig, fetchImpl: typeof fetch, log
     if (text.length > MAX_JWKS_BYTES) throw new Error("jwks too large");
     const next = await publicKeys(JSON.parse(text));
     if (next.size === 0) throw new Error("jwks has no usable Ed25519 keys");
+    const removed = new Set([...keys.keys()].filter((kid) => !next.has(kid)));
+    if (removed.size > 0) for (const [token, entry] of verified) if (removed.has(entry.kid)) verified.delete(token);
     keys = next;
     loaded = true;
   }
@@ -85,7 +89,7 @@ export function createJwtVerifier(auth: AuthConfig, fetchImpl: typeof fetch, log
     async verify(token) {
       const known = verified.get(token);
       if (known) {
-        if (known.exp * 1000 > Date.now()) return known;
+        if (known.until > Date.now() && keys.has(known.kid)) return known.result;
         verified.delete(token);
       }
       let header: { alg?: string; kid?: string };
@@ -112,7 +116,7 @@ export function createJwtVerifier(auth: AuthConfig, fetchImpl: typeof fetch, log
           issuer: auth.issuer,
           audience: auth.audience,
           requiredClaims: ["sub", "sid", "iat", "exp"],
-          maxTokenAge: MAX_TOKEN_AGE,
+          maxTokenAge: MAX_TOKEN_AGE_S,
           clockTolerance: 30,
         }));
       } catch (error) {
@@ -120,11 +124,11 @@ export function createJwtVerifier(auth: AuthConfig, fetchImpl: typeof fetch, log
         if (error instanceof errors.JWTExpired && error.claim === "exp") throw new HttpError(401, "token_expired", "Session expired. Request a new token.");
         throw invalid();
       }
-      const { sub, sid, exp } = payload;
+      const { sub, sid, exp, iat } = payload;
       if (typeof sub !== "string" || !sub || sub.length > MAX_SUBJECT_CHARS || typeof sid !== "string" || !sid || typeof exp !== "number") throw invalid();
       const result = Object.freeze({ sub, sid, exp });
       if (verified.size >= MAX_VERIFIED_TOKENS) verified.delete(verified.keys().next().value as string); // oldest first
-      verified.set(token, result);
+      verified.set(token, { result, until: Math.min(exp, Number(iat) + MAX_TOKEN_AGE_S) * 1000, kid: header.kid });
       return result;
     },
     close: () => clearInterval(timer),

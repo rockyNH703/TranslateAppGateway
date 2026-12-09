@@ -140,6 +140,21 @@ write_env() { # write_env <release> <file>
   public_host=$(sed -n 's/^PUBLIC_HOST=//p' "$ETC_DIR/deploy.conf")
   [[ "$public_host" =~ ^[a-z0-9.-]+$ ]] || die "PUBLIC_HOST in $ETC_DIR/deploy.conf is missing or invalid"
   for h in $(legacy_hosts); do legacy_origins="$legacy_origins,https://$h"; done
+  # Accounts (P2). PUBLIC_ORIGIN is the one origin cookies and tokens belong to (staging may set e.g.
+  # http://localhost:4801 for an SSH-forwarded browser test). Staging defaults: Turnstile test site key, captured email.
+  local origin site_key email_mode email_from
+  origin=$(conf_value PUBLIC_ORIGIN "https://$public_host")
+  if [ "$ENVIRONMENT" = staging ]; then
+    site_key=$(conf_value TURNSTILE_SITE_KEY 1x00000000000000000000AA)
+    email_mode=$(conf_value EMAIL_MODE capture)
+  else
+    site_key=$(conf_value TURNSTILE_SITE_KEY)
+    email_mode=$(conf_value EMAIL_MODE resend)
+    [ "$origin" = "https://$public_host" ] || die "prod PUBLIC_ORIGIN must be https://$public_host"
+  fi
+  email_from=$(conf_value EMAIL_FROM)
+  [ -n "$site_key" ] || die "TURNSTILE_SITE_KEY missing in $ETC_DIR/deploy.conf (owner creates the Turnstile widget)"
+  [ "$email_mode" != resend ] || [ -n "$email_from" ] || die "EMAIL_FROM missing in $ETC_DIR/deploy.conf"
   umask 077
   cat >"$2" <<EOF
 COMPOSE_PROJECT_NAME=$PROJECT
@@ -149,6 +164,11 @@ PUBLIC_HOST=$public_host
 LEGACY_ORIGINS=$legacy_origins
 APP_DIR=$APP_DIR
 ETC_DIR=$ETC_DIR
+AUTH_ENVIRONMENT=$ENVIRONMENT
+PUBLIC_ORIGIN=$origin
+TURNSTILE_SITE_KEY=$site_key
+EMAIL_MODE=$email_mode
+EMAIL_FROM=$email_from
 EOF
 }
 
@@ -171,12 +191,40 @@ put_secret() {
   log "$1 created"
 }
 
-# Prints the gw_rw password; it must be openssl hex (so it is safe inside a SQL literal and a URL).
-gw_db_password() {
+# role_db_password <secret name>: prints a runtime role's password; it must be openssl hex (so it is safe inside a SQL
+# literal and a URL).
+role_db_password() {
   local pw
-  pw=$(cat "$ETC_DIR/secrets/gw_db_password") || return 1
-  [[ "$pw" =~ ^[0-9a-f]{64}$ ]] || { echo "translateapp: gw_db_password is not 64 hex characters" >&2; return 1; }
+  pw=$(cat "$ETC_DIR/secrets/$1") || return 1
+  [[ "$pw" =~ ^[0-9a-f]{64}$ ]] || { echo "translateapp: $1 is not 64 hex characters" >&2; return 1; }
   printf '%s' "$pw"
+}
+gw_db_password() { role_db_password gw_db_password; }
+
+# The account service's secrets (P2): cookie/JWT-key secret, its least-privilege login (role auth_rw, migrations/002),
+# and the two third-party secrets. Turnstile and Resend are installed by the owner in prod (deploy refuses without
+# them); staging gets Cloudflare's always-pass Turnstile test secret and a placeholder email key (EMAIL_MODE=capture).
+ensure_auth_secrets() {
+  local pw
+  put_secret better_auth_secret 1000 "$(openssl rand -base64 48 | tr -d '\n')"
+  put_secret auth_db_password 0 "$(openssl rand -hex 32)"
+  pw=$(role_db_password auth_db_password) || die "invalid $ETC_DIR/secrets/auth_db_password"
+  put_secret auth_database_url 1000 "postgres://auth_rw:$pw@postgres:5432/translateapp"
+  [ "$(cat "$ETC_DIR/secrets/auth_database_url")" = "postgres://auth_rw:$pw@postgres:5432/translateapp" ] ||
+    die "$ETC_DIR/secrets/auth_database_url does not match auth_db_password"
+  if [ "$ENVIRONMENT" = staging ]; then
+    put_secret turnstile_secret 1000 "1x0000000000000000000000000000000AA"
+    put_secret resend_api_key 1000 "unused-in-capture-mode"
+  fi
+}
+
+# conf_value <KEY> [default]: one value from deploy.conf; only plain characters, so it is safe in the compose .env.
+conf_value() {
+  local v
+  v=$(sed -n "s/^$1=//p" "$ETC_DIR/deploy.conf" | tail -n 1)
+  v=${v:-${2:-}}
+  [[ "$v" =~ ^[A-Za-z0-9._:/@\<\>\ +-]*$ ]] || die "$1 in $ETC_DIR/deploy.conf has characters that are not allowed"
+  printf '%s' "$v"
 }
 
 # The gateway's least-privilege login (role gw_rw, migrations/001): its password (root only; migrate_db sets it in
@@ -212,10 +260,13 @@ migrate_db() {
     log "applying migration ${f##*/}"
     "${psql[@]}" --single-transaction -f - <"$f" || { log "migration ${f##*/} failed (rolled back)"; return 1; }
   done
-  pw=$(gw_db_password) || return 1
-  # This session logs no statement, not even on error: the statement carries the password.
-  printf "SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\nALTER ROLE gw_rw WITH LOGIN PASSWORD '%s';\n" "$pw" |
-    "${psql[@]}" || { log "setting the gw_rw login failed"; return 1; }
+  local role
+  for role in gw_rw auth_rw; do
+    pw=$(role_db_password "${role%_rw}_db_password") || return 1
+    # This session logs no statement, not even on error: the statement carries the password.
+    printf "SET log_statement = 'none';\nSET log_min_error_statement = 'panic';\nALTER ROLE %s WITH LOGIN PASSWORD '%s';\n" "$role" "$pw" |
+      "${psql[@]}" || { log "setting the $role login failed"; return 1; }
+  done
 }
 
 # Waits for the edge (and through it the gateway) to answer; returns non-zero on timeout.

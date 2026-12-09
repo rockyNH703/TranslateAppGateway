@@ -27,10 +27,14 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci --ignore-scripts
+      - run: npm ci --ignore-scripts
+        working-directory: auth
       - run: npm run typecheck
       # Unit, relay and security regression tests; no network (fake fetch, loopback sockets). The live test is manual.
       - run: npm test
       - run: npm audit --omit=dev --audit-level=high
+      - run: npm audit --omit=dev --audit-level=high
+        working-directory: auth
 
   deploy-kit:
     name: Deploy kit (validate.sh, ShellCheck)
@@ -78,6 +82,7 @@ jobs:
         with:
           persist-credentials: false
       - run: docker build -t translateapp-gateway:ci .
+      - run: docker build -t translateapp-auth:ci auth
       - name: Install Trivy
         run: |
           cd "$RUNNER_TEMP"
@@ -87,6 +92,10 @@ jobs:
       # Fails on fixable high or critical vulnerabilities in the image (OS packages and npm dependencies) and on
       # high or critical misconfigurations in the Dockerfile.
       - name: Scan the image
-        run: '"$RUNNER_TEMP/trivy" image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --no-progress translateapp-gateway:ci'
+        run: |
+          "$RUNNER_TEMP/trivy" image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --no-progress translateapp-gateway:ci
+          "$RUNNER_TEMP/trivy" image --exit-code 1 --severity HIGH,CRITICAL --ignore-unfixed --no-progress translateapp-auth:ci
       - name: Scan the Dockerfile
-        run: '"$RUNNER_TEMP/trivy" config --exit-code 1 --severity HIGH,CRITICAL Dockerfile'
+        run: |
+          "$RUNNER_TEMP/trivy" config --exit-code 1 --severity HIGH,CRITICAL Dockerfile
+          "$RUNNER_TEMP/trivy" config --exit-code 1 --severity HIGH,CRITICAL auth/Dockerfile

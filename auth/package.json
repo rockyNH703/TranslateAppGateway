@@ -1,0 +1,17 @@
+{
+  "name": "translateapp-auth",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Verba account service (Better Auth): sign-up, sign-in, sessions, and the short-lived tokens the gateway verifies.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/server.ts"
+  },
+  "dependencies": {
+    "better-auth": "1.7.30",
+    "pg": "8.23.1"
+  }
+}

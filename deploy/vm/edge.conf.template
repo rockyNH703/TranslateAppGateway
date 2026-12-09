@@ -4,14 +4,19 @@
 # Access log without query strings or headers (the speech token travels in Sec-WebSocket-Protocol). Set per server:
 # a server-level access_log replaces the image's http-level one, which logs $request (with the query string).
 # request_id is nginx's own random id, also sent to the gateway as X-Request-Id: one id joins the edge and gateway lines.
+# The password-reset link carries its one-time token in the path: logged as :token, never the value.
+map $uri $log_path { ~^/v1/auth/reset-password/ /v1/auth/reset-password/:token; default $uri; }
 log_format translateapp escape=json
-  '{"time":"$time_iso8601","request_id":"$request_id","method":"$request_method","path":"$uri","status":$status,'
+  '{"time":"$time_iso8601","request_id":"$request_id","method":"$request_method","path":"$log_path","status":$status,'
   '"bytes":$body_bytes_sent,"ms":$request_time,"upstream_ms":"$upstream_response_time"}';
 server_tokens off;
 
 map $http_upgrade $connection_upgrade { default upgrade; "" close; }
 # Only cloudflared (on 127.0.0.1) reaches this port, so CF-Connecting-IP is the real client (D-016).
 map $http_cf_connecting_ip $client_ip { default $http_cf_connecting_ip; "" $remote_addr; }
+# Account endpoints: a coarse per-address ceiling in front of the auth service's own per-endpoint limits.
+limit_req_zone $client_ip zone=auth:1m rate=60r/m;
+limit_req_status 429;
 # index.html (`/` and every SPA fallback) is revalidated on each load, so a deploy never leaves browsers on a stale index
 # that points at removed hashed assets. An empty value adds no header (assets keep `expires`, the API its own no-store).
 map $uri $index_cache_control { /index.html "no-cache"; default ""; }
@@ -35,8 +40,10 @@ server {
   # Resolve the gateway per request (Docker DNS), so a restarted gateway with a new address is found at once.
   resolver 127.0.0.11 valid=10s ipv6=off;
   set $gateway gateway:8787;
+  set $auth auth:3000;
 
-  add_header Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss://$host; media-src 'self' blob:; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" always;
+  # Turnstile (sign-in, sign-up, password reset): its script and its iframe come from challenges.cloudflare.com only.
+  add_header Content-Security-Policy "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; connect-src 'self' wss://$host; media-src 'self' blob:; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" always;
   add_header Strict-Transport-Security "max-age=31536000" always;
   add_header X-Content-Type-Options nosniff always;
   add_header Referrer-Policy no-referrer always;
@@ -66,6 +73,21 @@ server {
     proxy_set_header Connection $connection_upgrade;
     proxy_read_timeout 660s; # gateway caps a session at 600 s
     proxy_send_timeout 660s;
+  }
+
+  # Account service (Better Auth). Same origin as the web app, so its HttpOnly session cookie never crosses sites.
+  location /v1/auth/ {
+    if ($http_cf_connecting_ip = "") { return 403; } # prod-only
+    limit_req zone=auth burst=30 nodelay;
+    proxy_pass http://$auth;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $client_ip;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Request-Id $request_id; # replaces any client-sent id
+    proxy_set_header Connection "";
+    proxy_read_timeout 30s;
+    proxy_send_timeout 30s;
   }
 
   location /v1/ {

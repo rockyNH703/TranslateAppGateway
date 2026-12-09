@@ -14,5 +14,5 @@
     "noUnusedParameters": true,
     "skipLibCheck": true
   },
-  "include": ["src", "test", "scripts", "contract"]
+  "include": ["src", "test", "scripts", "contract", "auth/src", "auth/test"]
 }

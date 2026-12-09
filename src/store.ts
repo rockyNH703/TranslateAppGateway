@@ -44,7 +44,7 @@ export interface Store {
 }
 
 /** The schema version this gateway needs; deploy.sh applies deploy/vm/migrations as the database owner. */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2; // 002: gw.active_sessions (session revocation)
 
 /** Postgres store as the least-privilege role gw_rw: small pool, short timeouts, no DDL (the schema must already exist). */
 export async function createPgStore(connectionString: string, log: Logger): Promise<Store> {

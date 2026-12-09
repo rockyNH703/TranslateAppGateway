@@ -23,24 +23,28 @@ public_host=$(sed -n 's/^PUBLIC_HOST=//p' "$ETC_DIR/deploy.conf")
 [[ "$public_host" =~ ^[a-z0-9.-]+$ ]] || die "PUBLIC_HOST in $ETC_DIR/deploy.conf must be exactly one valid hostname"
 [ -d "$ETC_DIR/secrets" ] || die "missing $ETC_DIR/secrets (run secrets-init.sh)"
 ensure_gw_secrets
+ensure_auth_secrets
 # database_url (owner login) stays: older releases, and so rollbacks, still connect with it.
-for s in ollalink_api_key gateway_token_secret database_url db_password gw_db_password gateway_database_url; do
+for s in ollalink_api_key gateway_token_secret database_url db_password gw_db_password gateway_database_url \
+  better_auth_secret auth_db_password auth_database_url turnstile_secret resend_api_key; do
   [ -s "$ETC_DIR/secrets/$s" ] || die "missing secret $ETC_DIR/secrets/$s (see secrets-init.sh)"
 done
 BEFORE=$(foreign_snapshot)
 
 render_edge "$REL_DIR" "$public_host"
 
-# Gateway image, built here (D-020 #2), at low priority so the other applications keep the CPU.
-image=translateapp-gateway:$RELEASE
-if ! docker image inspect "$image" >/dev/null 2>&1; then
+# Gateway and account-service images, built here (D-020 #2), at low priority so the other applications keep the CPU.
+[ -f "$REL_DIR/gateway/auth/Dockerfile" ] || die "release is missing gateway/auth (the account service)"
+for build in "translateapp-gateway:$RELEASE $REL_DIR/gateway" "translateapp-auth:$RELEASE $REL_DIR/gateway/auth"; do
+  read -r image context <<<"$build"
+  docker image inspect "$image" >/dev/null 2>&1 && continue
   check_disk "$BUILD_HEADROOM_BYTES"
   check_backup_window
-  if ! nice -n 15 docker build --label app=translateapp -t "$image" "$REL_DIR/gateway"; then
+  if ! nice -n 15 docker build --label app=translateapp -t "$image" "$context"; then
     docker image rm "$image" >/dev/null 2>&1 || true
-    die "image build failed"
+    die "image build failed: $image"
   fi
-fi
+done
 check_disk
 
 PREVIOUS=""
@@ -82,6 +86,10 @@ tcompose up -d --remove-orphans || fail_back "compose up failed"
 wait_healthy || fail_back "not healthy"
 # Real-database check inside the new gateway: shared budget windows, events, purge, and that it runs as gw_rw without DDL.
 docker exec "${PROJECT}-gateway" node src/selfcheck.ts || fail_back "gateway selfcheck failed"
+# The account service: ready (database reachable), runs as auth_rw without DDL, schema matches this release.
+for _ in $(seq 1 30); do docker exec "${PROJECT}-auth" wget -qO /dev/null http://127.0.0.1:3000/readyz && break; sleep 2; done
+docker exec "${PROJECT}-auth" wget -qO /dev/null http://127.0.0.1:3000/readyz || fail_back "auth service not ready"
+docker exec "${PROJECT}-auth" node src/selfcheck.ts || fail_back "auth selfcheck failed"
 
 # Keep the active release and the two before it; remove older release dirs and their images only.
 mapfile -t old < <(ls -1t "$APP_DIR/releases" | tail -n +4)
@@ -89,7 +97,7 @@ for r in "${old[@]}"; do
   [[ "$r" =~ ^r[0-9]{8}T[0-9]{6}Z(-[0-9a-f]{7,12}){3}$ ]] || continue # never touch anything unexpected
   if [ "$r" = "$RELEASE" ] || [ "$r" = "$PREVIOUS" ]; then continue; fi
   rm -rf -- "${APP_DIR:?}/releases/$r"
-  docker image rm "translateapp-gateway:$r" >/dev/null 2>&1 || true
+  docker image rm "translateapp-gateway:$r" "translateapp-auth:$r" >/dev/null 2>&1 || true
 done
 
 # Stable path for the systemd timers (backup, healthcheck): the scripts of the live release.

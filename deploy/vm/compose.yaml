@@ -32,7 +32,7 @@ services:
     memswap_limit: 48m
     cpus: 0.25
     pids_limit: 64
-    depends_on: [gateway]
+    depends_on: [gateway, auth]
     networks: [frontend]
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "--header", "Host: ${PUBLIC_HOST:?}", "http://127.0.0.1:8080/healthz"]
@@ -50,11 +50,16 @@ services:
       HOST: 0.0.0.0
       PORT: "8787"
       TRUST_PROXY_HOPS: "1" # edge rebuilds X-Forwarded-For from CF-Connecting-IP (D-016)
-      ALLOWED_ORIGINS: https://${PUBLIC_HOST}${LEGACY_ORIGINS:-},tauri://localhost,http://tauri.localhost # LEGACY_ORIGINS: hostname move (lib.sh)
+      ALLOWED_ORIGINS: https://${PUBLIC_HOST}${LEGACY_ORIGINS:-},${PUBLIC_ORIGIN:?},tauri://localhost,http://tauri.localhost # LEGACY_ORIGINS: hostname move (lib.sh)
       OLLALINK_API_KEY_FILE: /run/secrets/ollalink_api_key
       GATEWAY_TOKEN_SECRET_FILE: /run/secrets/gateway_token_secret
       DATABASE_URL_FILE: /run/secrets/gateway_database_url # least-privilege role gw_rw (migrations/001), not the owner
       NODE_OPTIONS: --max-old-space-size=128 # heap + buffers stay under mem_limit 256m (no content caches: privacy)
+      # Accounts are mandatory (P2): only the auth service's Ed25519 tokens are accepted; POST /v1/session answers 410.
+      LEGACY_SESSIONS: "false"
+      AUTH_JWKS_URL: http://auth:3000/v1/auth/jwks # compose-internal
+      AUTH_ISSUER: ${PUBLIC_ORIGIN:?}
+      AUTH_AUDIENCE: verba-gateway
     env_file:
       - path: ${ETC_DIR:?}/gateway.env # optional tuning: rate limits and spend caps (names in INFRASTRUCTURE.md)
         required: false
@@ -68,6 +73,40 @@ services:
     depends_on:
       postgres:
         condition: service_started # the gateway serves without the DB (in-memory budgets, /readyz 503)
+      auth:
+        condition: service_started # signing keys: fetched in the background, last good set kept
+    networks: [frontend, backend]
+
+  # Account service (Better Auth): sign-up, sign-in, sessions, and the 5-minute tokens the gateway verifies offline.
+  # Schema auth via the least-privilege role auth_rw (migrations/002). Outbound: Resend (email) and Turnstile siteverify.
+  auth:
+    <<: *hardening
+    container_name: ${COMPOSE_PROJECT_NAME}-auth
+    image: translateapp-auth:${RELEASE}
+    pull_policy: never # built on the VM by deploy.sh
+    environment:
+      HOST: 0.0.0.0
+      PORT: "3000"
+      AUTH_ENVIRONMENT: ${AUTH_ENVIRONMENT:?}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?}
+      BETTER_AUTH_SECRET_FILE: /run/secrets/better_auth_secret
+      AUTH_DATABASE_URL_FILE: /run/secrets/auth_database_url
+      TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:?}
+      TURNSTILE_SECRET_KEY_FILE: /run/secrets/turnstile_secret
+      EMAIL_MODE: ${EMAIL_MODE:?}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      RESEND_API_KEY_FILE: /run/secrets/resend_api_key
+      NODE_OPTIONS: --max-old-space-size=96
+    secrets: [better_auth_secret, auth_database_url, turnstile_secret, resend_api_key]
+    tmpfs: [/tmp]
+    mem_limit: 160m
+    memswap_limit: 160m
+    cpus: 0.5
+    pids_limit: 64
+    stop_grace_period: 15s
+    depends_on:
+      postgres:
+        condition: service_started
     networks: [frontend, backend]
 
   postgres:
@@ -115,6 +154,10 @@ secrets:
   # Owner login, unused by this release: older releases (rollback) mount it from their own compose file. Never delete.
   database_url: { file: "${ETC_DIR}/secrets/database_url" }                 # uid 1000
   db_password: { file: "${ETC_DIR}/secrets/db_password" }                   # uid 999 (postgres)
+  better_auth_secret: { file: "${ETC_DIR}/secrets/better_auth_secret" }     # uid 1000, cookie signing + JWT key encryption
+  auth_database_url: { file: "${ETC_DIR}/secrets/auth_database_url" }       # uid 1000, role auth_rw
+  turnstile_secret: { file: "${ETC_DIR}/secrets/turnstile_secret" }         # uid 1000, installed by the owner (prod)
+  resend_api_key: { file: "${ETC_DIR}/secrets/resend_api_key" }             # uid 1000, installed by the owner (prod)
 
 networks:
   frontend:

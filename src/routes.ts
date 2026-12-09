@@ -258,8 +258,13 @@ export function createRoutes({ config, catalog, upstream, limiters, budgets, cac
     const context: ResultContext = { target, inputLength: input.length, codes };
     const signal = clientAbort(res);
 
-    let result = caches.translations.get(key);
-    if (result) {
+    // Same language on both sides: nothing to translate. The provider answers 503 translation_unavailable for these
+    // (82% of 50 audit calls), which reached users as an error; answer with the text itself, without a provider call.
+    let result = source === target ? Object.freeze({ translation: input, source, target, numbers_verified: true, characters: input.length }) : caches.translations.get(key);
+    if (source === target) {
+      timing.cache = "hit";
+      timing.upstreamMs = 0;
+    } else if (result) {
       timing.cache = "hit";
       timing.upstreamMs = 0;
     } else if (!stream || translateFlights.has(key)) {

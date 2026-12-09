@@ -416,3 +416,14 @@ describe("audit 2026-12-09: provider answers that are not audio", () => {
     }
   });
 });
+
+describe("audit 2026-12-09: same source and target language", () => {
+  it("answers with the text itself, without a provider call or budget, instead of a provider 502", async () => {
+    const token = await session();
+    const before = calls.length;
+    const res = await post("/v1/translate", token, { text: "Hola, ¿qué tal?", source: "es", target: "es-MX" });
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ translation: "Hola, ¿qué tal?", source: "es", target: "es", numbers_verified: true, characters: 15 });
+    expect(calls.length).toBe(before);
+  });
+});

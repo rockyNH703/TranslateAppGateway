@@ -43,7 +43,7 @@ async function mapFailure(response: Response, log: Logger, url: string): Promise
     // Not capacity: seen reproducibly in production, e.g. English text sent with source "es". Saying "busy" would
     // send users and clients into pointless retries.
     log("warn", "provider could not translate", { url: new URL(url).host, status, code });
-    return new HttpError(502, "upstream_unavailable", "The AI service could not translate this text. Check the source language, or try again.");
+    return new HttpError(502, "upstream_unavailable", "The AI service could not translate this text. It may already be in the target language, or the source language may be wrong.");
   }
   if (status === 429 || status === 503) {
     const retry = Number(response.headers.get("retry-after")) || 5;

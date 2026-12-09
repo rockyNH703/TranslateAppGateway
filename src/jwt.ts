@@ -22,6 +22,7 @@ const REFRESH_MS = 10 * 60_000;
 const UNKNOWN_KID_COOLDOWN_MS = 30_000;
 const MAX_TOKEN_AGE = "20m"; // tokens live 5 minutes; anything older was issued with a wrong clock or replayed
 const MAX_SUBJECT_CHARS = 256;
+const MAX_VERIFIED_TOKENS = 10_000; // ~5 min of tokens for thousands of users; each entry is a few hundred bytes
 
 const invalid = () => new HttpError(401, "unauthorized", "Invalid session token.");
 
@@ -52,6 +53,10 @@ export function createJwtVerifier(auth: AuthConfig, fetchImpl: typeof fetch, log
   let loaded = false;
   let inflight: Promise<void> | null = null;
   let lastTriggered = -Infinity;
+  // Ed25519 verification costs ~1 ms in Node's WebCrypto, and a client reuses its token for its whole life. The exact
+  // token string maps to its verified claims until it expires: a tampered or different token never matches. Credentials
+  // only (account and session ids), never request content. Keys of a rotated-out signer stop verifying new tokens at once.
+  const verified = new Map<string, VerifiedJwt>();
 
   async function load(): Promise<void> {
     const response = await fetchImpl(auth.jwksUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), redirect: "error", headers: { Accept: "application/json" } });
@@ -78,6 +83,11 @@ export function createJwtVerifier(auth: AuthConfig, fetchImpl: typeof fetch, log
 
   return {
     async verify(token) {
+      const known = verified.get(token);
+      if (known) {
+        if (known.exp * 1000 > Date.now()) return known;
+        verified.delete(token);
+      }
       let header: { alg?: string; kid?: string };
       try {
         header = decodeProtectedHeader(token);
@@ -112,7 +122,10 @@ export function createJwtVerifier(auth: AuthConfig, fetchImpl: typeof fetch, log
       }
       const { sub, sid, exp } = payload;
       if (typeof sub !== "string" || !sub || sub.length > MAX_SUBJECT_CHARS || typeof sid !== "string" || !sid || typeof exp !== "number") throw invalid();
-      return { sub, sid, exp };
+      const result = Object.freeze({ sub, sid, exp });
+      if (verified.size >= MAX_VERIFIED_TOKENS) verified.delete(verified.keys().next().value as string); // oldest first
+      verified.set(token, result);
+      return result;
     },
     close: () => clearInterval(timer),
   };

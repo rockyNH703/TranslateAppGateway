@@ -7,6 +7,7 @@ import { type CryptoKey, exportJWK, generateKeyPair, type JWK, SignJWT } from "j
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { WebSocketServer } from "ws";
 import { createApp } from "../src/app.ts";
+import { createJwtVerifier } from "../src/jwt.ts";
 import { signToken } from "../src/auth.ts";
 import { loadConfig } from "../src/config.ts";
 
@@ -273,5 +274,23 @@ describe("request IDs and log fingerprints", () => {
     const withTokenSecret = createHmac("sha256", SECRET).update("127.0.0.1").digest("hex");
     expect(line?.fields.ip).toBeTruthy();
     expect(String(line?.fields.ip)).not.toBe(withTokenSecret.slice(0, String(line?.fields.ip).length));
+  });
+});
+
+describe("verification cost", () => {
+  it("verifies a token reused across requests in well under a millisecond, and never trusts a tampered copy", async () => {
+    const verifier = createJwtVerifier({ jwksUrl: "http://auth.test/jwks", issuer: ISSUER, audience: AUDIENCE }, fakeFetch, () => {});
+    const token = await jwt();
+    expect((await verifier.verify(token)).sub).toBe("user-1");
+    const runs = 2000;
+    const start = performance.now();
+    for (let i = 0; i < runs; i++) await verifier.verify(token);
+    expect((performance.now() - start) / runs).toBeLessThan(0.2);
+    const [h, p, sig] = token.split(".");
+    const tampered = `${h}.${p}.${sig.slice(0, -2)}${sig.endsWith("AA") ? "BA" : "AA"}`;
+    await expect(verifier.verify(tampered)).rejects.toMatchObject({ status: 401 });
+    const forged = `${h}.${Buffer.from(JSON.stringify({ sub: "admin", sid: "s", iss: ISSUER, aud: AUDIENCE, iat: Math.floor(Date.now() / 1000), exp: Math.floor(Date.now() / 1000) + 300 })).toString("base64url")}.${sig}`;
+    await expect(verifier.verify(forged)).rejects.toMatchObject({ status: 401 });
+    verifier.close();
   });
 });

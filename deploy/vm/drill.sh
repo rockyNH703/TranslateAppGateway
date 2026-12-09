@@ -35,7 +35,7 @@ drill_account() {
     -d "{\"name\":\"Drill\",\"email\":\"$DRILL_EMAIL\",\"password\":\"$DRILL_PW\",\"callbackURL\":\"/\"}" \
     "http://127.0.0.1:$EDGE_PORT/v1/auth/sign-up/email"
   sleep 1
-  link=$(docker exec "$PROJECT-auth" wget -qO- http://127.0.0.1:3001/outbox | grep -o 'http[^" ]*verify-email[^" ]*' | tail -1)
+  link=$(docker exec "$PROJECT-auth" wget -qO- http://127.0.0.1:3001/outbox | grep -o 'http[^" \]*verify-email[^" \]*' | tail -1)
   [ -n "$link" ] || return 1
   [ "$(edge -H "Origin: $origin" "http://127.0.0.1:$EDGE_PORT/${link#*://*/}")" = 302 ]
 }

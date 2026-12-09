@@ -120,7 +120,11 @@ owner inside the container after the pre-deploy backup and before the new gatewa
 password from `gw_db_password` over stdin; a failed migration rolls back. `deploy.sh` and `secrets-init.sh` create the two
 `gw_rw` secrets when missing (never overwritten). Rollback: an older release still mounts the owner `database_url` (never
 delete it) and recreates empty tables in `public` at start-up, so budgets restart from zero (the `gw` rows stay; a
-later forward deploy uses them again). `shared_buffers 32MB`, `max_connections 20`, `max_wal_size 64MB`. Only the gateway connects. If the DB is down the
+later forward deploy uses them again). After such a rollback and a second forward deploy, the empty `public.budget_windows` /
+`public.security_events` the old release created stay behind (migration 001 moves tables only when `gw.*` is missing):
+harmless, unused, may be dropped by hand. Address and client fingerprints use a key derived (HKDF,
+`verba/log-fingerprint/v1`) from `gateway_token_secret`: rotating that secret resets every per-user and per-address
+budget window and changes log fingerprints (give the log key its own secret before rotating it). `shared_buffers 32MB`, `max_connections 20`, `max_wal_size 64MB`. Only the gateway connects. If the DB is down the
 gateway keeps serving with in-memory budgets and `/readyz` returns 503 (deploys refuse to switch to an unready release).
 
 ## 9. Environment variables (names only)
@@ -167,10 +171,11 @@ Staging has no tunnel or tunnel-sync: write `PUBLIC_HOST=staging.invalid` (any v
 `/etc/translateapp-staging/deploy.conf` by hand; the drill sends that Host header.
 **Staging drill** (owner approval, one session under the lock): set `TRANSLATE_CHARS_PER_HOUR=40` in
 `/etc/translateapp-staging/gateway.env`, upload two releases with `push.sh staging`, then on the VM
-`deploy/vm/drill.sh staging <A> <B>`: (a) DB selfcheck, `gw_rw` cannot create tables in `gw`/`public`, the gateway's
+`deploy/vm/drill.sh staging <A> <B>` (A = the production release, B = the new one; each is deployed with its own kit,
+A then B, and the checks run against B): (a) DB selfcheck, `gw_rw` cannot create tables in `gw`/`public`, the gateway's
 connections are all `gw_rw`, (b) DB down → API 200 + `/readyz` 503 → recovers, (c) spend
-survives a gateway restart (503), (d) 413 / unknown Host / CF header, (e) backup + restore check, (f) deploy B → rollback
-to A → forward, (g) other apps unchanged. Tear down afterwards with an explicit `-p translateapp-staging`.
+survives a gateway restart (503), (d) 413 / unknown Host / CF header, (e) backup + restore check, (f) rollback
+to A (serves on the migrated database) → forward to B, (g) other apps unchanged. Tear down afterwards with an explicit `-p translateapp-staging`.
 
 ## 13. Rollback
 `deploy/vm/rollback.sh prod` restores `.env.previous` (previous image and web files are kept) and re-verifies health.

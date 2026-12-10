@@ -291,6 +291,11 @@ Consequence: the quick tunnel (D-021) serves the **web app only**. Windows, macO
 made; the Tauri CSP in CB1 (`src-tauri/tauri.conf.json`) currently lists `translate.namahos.com` and must match it.
 
 ## 22. Production status (2026-12-10)
+**Google sign-in LIVE** (2026-12-10): owner created the Google OAuth clients (web, Android, iOS, desktop; one project,
+consent screen published, no logo so no verification needed); web client secret installed, all four client ids in
+`GOOGLE_CLIENT_IDS`; wiring checked 9/9 in production; the owner signed in with Google on the live site (2 Google
+accounts, 2 live sessions). Apple sign-in stays off (owner decision). The redirect URI is the quick-tunnel name: update
+the Google console if it changes.
 **Central auth complete for web, native-ready** (2026-12-10 09:33 UTC): release `r20261210T093342Z-9e43669-0263703-9e43669`
 (migration 004). Live and verified in production, 210/210 checks: two-step verification (API 23/23, real browser 8/8),
 devices / change password / per-network throttle / native bearer / token hygiene (33/33), the earlier groups (48 + 18 + 41

@@ -26,7 +26,7 @@ ensure_gw_secrets
 ensure_auth_secrets
 # database_url (owner login) stays: older releases, and so rollbacks, still connect with it.
 for s in ollalink_api_key gateway_token_secret database_url db_password gw_db_password gateway_database_url \
-  better_auth_secret auth_db_password auth_database_url turnstile_secret resend_api_key; do
+  better_auth_secret auth_db_password auth_database_url ollastack_mail_token; do
   [ -s "$ETC_DIR/secrets/$s" ] || die "missing secret $ETC_DIR/secrets/$s (see secrets-init.sh)"
 done
 BEFORE=$(foreign_snapshot)

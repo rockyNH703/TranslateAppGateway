@@ -27,11 +27,11 @@ token() {
   if [ -n "$legacy" ]; then printf '%s' "$legacy"; return; fi
   printf '{"email":"%s","password":"%s"}' "$DRILL_EMAIL" "$DRILL_PW" | docker exec -i "$PROJECT-auth" node src/opsToken.ts
 }
-# Signs up and verifies the drill account on the live P2 release (staging: Turnstile test keys, captured email).
+# Signs up and verifies the drill account on the live P2 release (staging: captured email).
 drill_account() {
   local origin link
   origin=$(sed -n 's/^PUBLIC_ORIGIN=//p' "$APP_DIR/.env")
-  curl -s -o /dev/null -m 10 -H "Host: $host" -H "Origin: $origin" -H 'Content-Type: application/json' -H 'x-captcha-response: drill' \
+  curl -s -o /dev/null -m 10 -H "Host: $host" -H "Origin: $origin" -H 'Content-Type: application/json' \
     -d "{\"name\":\"Drill\",\"email\":\"$DRILL_EMAIL\",\"password\":\"$DRILL_PW\",\"callbackURL\":\"/\"}" \
     "http://127.0.0.1:$EDGE_PORT/v1/auth/sign-up/email"
   sleep 1

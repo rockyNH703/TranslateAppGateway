@@ -141,21 +141,20 @@ write_env() { # write_env <release> <file>
   [[ "$public_host" =~ ^[a-z0-9.-]+$ ]] || die "PUBLIC_HOST in $ETC_DIR/deploy.conf is missing or invalid"
   for h in $(legacy_hosts); do legacy_origins="$legacy_origins,https://$h"; done
   # Accounts (P2). PUBLIC_ORIGIN is the one origin cookies and tokens belong to (staging may set e.g.
-  # http://localhost:4801 for an SSH-forwarded browser test). Staging defaults: Turnstile test site key, captured email.
-  local origin site_key email_mode email_from
+  # http://localhost:4801 for an SSH-forwarded browser test). Account emails go through the owner's OllaStack mail
+  # service from mailbox OLLASTACK_MAILBOX_ID; staging defaults to captured email (EMAIL_MODE=capture).
+  local origin email_mode mailbox_id
   origin=$(conf_value PUBLIC_ORIGIN "https://$public_host")
   if [ "$ENVIRONMENT" = staging ]; then
-    site_key=$(conf_value TURNSTILE_SITE_KEY 1x00000000000000000000AA)
     email_mode=$(conf_value EMAIL_MODE capture)
   else
-    site_key=$(conf_value TURNSTILE_SITE_KEY)
-    email_mode=$(conf_value EMAIL_MODE resend)
+    email_mode=$(conf_value EMAIL_MODE ollastack)
     [ "$origin" = "https://$public_host" ] || die "prod PUBLIC_ORIGIN must be https://$public_host"
-    [ "$site_key" != 1x00000000000000000000AA ] || die "prod TURNSTILE_SITE_KEY is Cloudflare's test key"
+    [ "$email_mode" = ollastack ] || die "prod EMAIL_MODE must be ollastack"
   fi
-  email_from=$(conf_value EMAIL_FROM)
-  [ -n "$site_key" ] || die "TURNSTILE_SITE_KEY missing in $ETC_DIR/deploy.conf (owner creates the Turnstile widget)"
-  [ "$email_mode" != resend ] || [ -n "$email_from" ] || die "EMAIL_FROM missing in $ETC_DIR/deploy.conf"
+  mailbox_id=$(conf_value OLLASTACK_MAILBOX_ID)
+  [ "$email_mode" != ollastack ] || [[ "$mailbox_id" =~ ^[A-Za-z0-9_-]{1,64}$ ]] ||
+    die "OLLASTACK_MAILBOX_ID missing or invalid in $ETC_DIR/deploy.conf (the OllaStack mailbox that sends account email)"
   umask 077
   cat >"$2" <<EOF
 COMPOSE_PROJECT_NAME=$PROJECT
@@ -167,9 +166,8 @@ APP_DIR=$APP_DIR
 ETC_DIR=$ETC_DIR
 AUTH_ENVIRONMENT=$ENVIRONMENT
 PUBLIC_ORIGIN=$origin
-TURNSTILE_SITE_KEY=$site_key
 EMAIL_MODE=$email_mode
-EMAIL_FROM=$email_from
+OLLASTACK_MAILBOX_ID=$mailbox_id
 EOF
 }
 
@@ -203,8 +201,8 @@ role_db_password() {
 gw_db_password() { role_db_password gw_db_password; }
 
 # The account service's secrets (P2): cookie/JWT-key secret, its least-privilege login (role auth_rw, migrations/002),
-# and the two third-party secrets. Turnstile and Resend are installed by the owner in prod (deploy refuses without
-# them); staging gets Cloudflare's always-pass Turnstile test secret and a placeholder email key (EMAIL_MODE=capture).
+# and the OllaStack mail token. The token comes from the owner's OllaStack account and is installed by the operator
+# (deploy refuses without it); staging gets a placeholder unless a real token was installed first (capture needs none).
 ensure_auth_secrets() {
   local pw
   put_secret better_auth_secret 1000 "$(openssl rand -base64 48 | tr -d '\n')"
@@ -214,8 +212,7 @@ ensure_auth_secrets() {
   [ "$(cat "$ETC_DIR/secrets/auth_database_url")" = "postgres://auth_rw:$pw@postgres:5432/translateapp" ] ||
     die "$ETC_DIR/secrets/auth_database_url does not match auth_db_password"
   if [ "$ENVIRONMENT" = staging ]; then
-    put_secret turnstile_secret 1000 "1x0000000000000000000000000000000AA"
-    put_secret resend_api_key 1000 "unused-in-capture-mode"
+    put_secret ollastack_mail_token 1000 "unused-in-capture-mode"
   fi
 }
 

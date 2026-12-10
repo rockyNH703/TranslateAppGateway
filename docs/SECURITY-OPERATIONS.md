@@ -83,8 +83,8 @@ it never makes a client "trusted", so the server-side limits stay.
 
 | Platform | Mechanism | Cost | Effort | Recommendation |
 |---|---|---|---|---|
-| Web | Cloudflare Turnstile (invisible challenge) on `POST /v1/session` | free | small: widget in CB1, server-side verify call in the gateway, CSP allows `challenges.cloudflare.com` | **do first**: Cloudflare is already in use, covers the most abusable client |
-| Windows / macOS (Tauri) | same Turnstile widget inside the webview (no OS attestation exists for desktop) | free | small, shared with web | together with web |
+| Web | Cloudflare Turnstile (invisible challenge) on `POST /v1/session` | free | small: widget in CB1, server-side verify call in the gateway, CSP allows `challenges.cloudflare.com` | **declined by the owner (2026-12-10)**: no captcha; web abuse is bounded by mandatory verified accounts, per-IP auth limits and a global hourly cap on account emails |
+| Windows / macOS (Tauri) | same Turnstile widget inside the webview (no OS attestation exists for desktop) | free | small, shared with web | declined with web (2026-12-10) |
 | Android | Play Integrity API (standard request, nonce bound to `client_id`) verified server-side | free quota | medium: Google Cloud project, Play Console app | when the app is in Play Console (B-5) |
 | iOS | App Attest (DeviceCheck) attestation + assertion per session | free | medium: Apple Developer account | when the iOS app exists (B-2) |
 

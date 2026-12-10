@@ -6,3 +6,12 @@ coverage/
 .env.*
 !.env.example
 ollalink_apis.txt
+# owner credential files and key material - never commit
+cf_token.txt
+ollastack.txt
+git_setup.txt
+*.pem
+*.key
+*.p12
+*.pfx
+secrets/

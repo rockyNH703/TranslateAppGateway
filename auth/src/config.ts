@@ -2,7 +2,8 @@ import { readFileSync } from "node:fs";
 
 type Env = Record<string, string | undefined>;
 
-export type EmailMode = "resend" | "capture";
+/** ollastack: the owner's OllaStack Agent Mail service (production); capture: staging and tests only. */
+export type EmailMode = "ollastack" | "capture";
 
 export interface AuthServiceConfig {
   environment: "prod" | "staging" | "dev";
@@ -15,8 +16,8 @@ export interface AuthServiceConfig {
   /** Postgres login of role auth_rw (search_path auth); null = in-memory (tests only). */
   databaseUrl: string | null;
   audience: string;
-  turnstile: { siteKey: string; secretKey: string };
-  email: { mode: EmailMode; from: string; resendApiKey: string };
+  /** Account emails: OllaStack token (mail.agent send scope) and the sending mailbox; hourlyCap bounds all sends. */
+  email: { mode: EmailMode; mailToken: string; mailboxId: string; hourlyCap: number };
 }
 
 /** A secret from NAME, or from the file named by NAME_FILE (container secrets). Messages never contain the value. */
@@ -32,9 +33,6 @@ function required(value: string, name: string): string {
   if (!value) throw new Error(`${name} is required`);
   return value;
 }
-
-// Cloudflare's documented always-pass Turnstile test secret: allowed outside production only.
-export const TURNSTILE_TEST_SECRET = "1x0000000000000000000000000000000AA";
 
 /** Reads and validates all configuration once at startup; a bad value stops the process with a clear message. */
 export function loadAuthConfig(env: Env = process.env): AuthServiceConfig {
@@ -54,15 +52,14 @@ export function loadAuthConfig(env: Env = process.env): AuthServiceConfig {
   const authSecret = required(secret(env, "BETTER_AUTH_SECRET"), "BETTER_AUTH_SECRET");
   if (authSecret.length < 32) throw new Error("BETTER_AUTH_SECRET must be at least 32 characters");
 
-  const siteKey = required(env.TURNSTILE_SITE_KEY?.trim() ?? "", "TURNSTILE_SITE_KEY");
-  const secretKey = required(secret(env, "TURNSTILE_SECRET_KEY"), "TURNSTILE_SECRET_KEY");
-  if (environment === "prod" && secretKey === TURNSTILE_TEST_SECRET) throw new Error("TURNSTILE_SECRET_KEY is Cloudflare's test key; prod needs the real widget");
-
-  const mode = (env.EMAIL_MODE?.trim() || "resend") as EmailMode;
-  if (mode !== "resend" && mode !== "capture") throw new Error("EMAIL_MODE must be resend or capture");
+  const mode = (env.EMAIL_MODE?.trim() || "ollastack") as EmailMode;
+  if (mode !== "ollastack" && mode !== "capture") throw new Error("EMAIL_MODE must be ollastack or capture");
   if (mode === "capture" && environment === "prod") throw new Error("EMAIL_MODE=capture is for staging and tests only");
-  const resendApiKey = mode === "resend" ? required(secret(env, "RESEND_API_KEY"), "RESEND_API_KEY") : "";
-  const from = mode === "resend" ? required(env.EMAIL_FROM?.trim() ?? "", "EMAIL_FROM") : env.EMAIL_FROM?.trim() || "Verba <noreply@localhost>";
+  const mailToken = mode === "ollastack" ? required(secret(env, "OLLASTACK_MAIL_TOKEN"), "OLLASTACK_MAIL_TOKEN") : "";
+  const mailboxId = mode === "ollastack" ? required(env.OLLASTACK_MAILBOX_ID?.trim() ?? "", "OLLASTACK_MAILBOX_ID") : "";
+  if (mailboxId && !/^[A-Za-z0-9_-]{1,64}$/.test(mailboxId)) throw new Error("OLLASTACK_MAILBOX_ID must be a mailbox id (letters, digits, _ and -)");
+  const hourlyCap = Number(env.EMAIL_HOURLY_CAP?.trim() || 200);
+  if (!Number.isInteger(hourlyCap) || hourlyCap < 1) throw new Error("EMAIL_HOURLY_CAP must be a positive integer");
 
   const databaseUrl = secret(env, "AUTH_DATABASE_URL");
   if (!databaseUrl && environment !== "dev") throw new Error("AUTH_DATABASE_URL is required outside dev");
@@ -78,7 +75,6 @@ export function loadAuthConfig(env: Env = process.env): AuthServiceConfig {
     secret: authSecret,
     databaseUrl: databaseUrl || null,
     audience: env.AUTH_AUDIENCE?.trim() || "verba-gateway",
-    turnstile: { siteKey, secretKey },
-    email: { mode, from, resendApiKey },
+    email: { mode, mailToken, mailboxId, hourlyCap },
   };
 }

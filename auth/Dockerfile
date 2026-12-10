@@ -10,5 +10,5 @@ COPY src ./src
 USER node
 EXPOSE 3000
 HEALTHCHECK --interval=30s --timeout=3s --start-period=20s --start-interval=2s CMD wget -qO- "http://127.0.0.1:${PORT:-3000}/healthz" || exit 1
-# Secrets come as files: BETTER_AUTH_SECRET_FILE, AUTH_DATABASE_URL_FILE, TURNSTILE_SECRET_KEY_FILE, RESEND_API_KEY_FILE.
+# Secrets come as files: BETTER_AUTH_SECRET_FILE, AUTH_DATABASE_URL_FILE, OLLASTACK_MAIL_TOKEN_FILE.
 CMD ["node", "src/main.ts"]

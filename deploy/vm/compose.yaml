@@ -78,7 +78,7 @@ services:
     networks: [frontend, backend]
 
   # Account service (Better Auth): sign-up, sign-in, sessions, and the 5-minute tokens the gateway verifies offline.
-  # Schema auth via the least-privilege role auth_rw (migrations/002). Outbound: Resend (email) and Turnstile siteverify.
+  # Schema auth via the least-privilege role auth_rw (migrations/002). Outbound: the OllaStack mail API (account emails).
   auth:
     <<: *hardening
     container_name: ${COMPOSE_PROJECT_NAME}-auth
@@ -91,13 +91,11 @@ services:
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:?}
       BETTER_AUTH_SECRET_FILE: /run/secrets/better_auth_secret
       AUTH_DATABASE_URL_FILE: /run/secrets/auth_database_url
-      TURNSTILE_SITE_KEY: ${TURNSTILE_SITE_KEY:?}
-      TURNSTILE_SECRET_KEY_FILE: /run/secrets/turnstile_secret
       EMAIL_MODE: ${EMAIL_MODE:?}
-      EMAIL_FROM: ${EMAIL_FROM:-}
-      RESEND_API_KEY_FILE: /run/secrets/resend_api_key
+      OLLASTACK_MAILBOX_ID: ${OLLASTACK_MAILBOX_ID:-}
+      OLLASTACK_MAIL_TOKEN_FILE: /run/secrets/ollastack_mail_token
       NODE_OPTIONS: --max-old-space-size=96
-    secrets: [better_auth_secret, auth_database_url, turnstile_secret, resend_api_key]
+    secrets: [better_auth_secret, auth_database_url, ollastack_mail_token]
     tmpfs: [/tmp]
     mem_limit: 160m
     memswap_limit: 160m
@@ -156,8 +154,7 @@ secrets:
   db_password: { file: "${ETC_DIR}/secrets/db_password" }                   # uid 999 (postgres)
   better_auth_secret: { file: "${ETC_DIR}/secrets/better_auth_secret" }     # uid 1000, cookie signing + JWT key encryption
   auth_database_url: { file: "${ETC_DIR}/secrets/auth_database_url" }       # uid 1000, role auth_rw
-  turnstile_secret: { file: "${ETC_DIR}/secrets/turnstile_secret" }         # uid 1000, installed by the owner (prod)
-  resend_api_key: { file: "${ETC_DIR}/secrets/resend_api_key" }             # uid 1000, installed by the owner (prod)
+  ollastack_mail_token: { file: "${ETC_DIR}/secrets/ollastack_mail_token" } # uid 1000, OllaStack mail.agent token (owner's account)
 
 networks:
   frontend:

@@ -1,5 +1,4 @@
 import { betterAuth, type BetterAuthOptions } from "better-auth";
-import { captcha } from "better-auth/plugins/captcha";
 import { jwt } from "better-auth/plugins/jwt";
 import type { AuthServiceConfig } from "./config.ts";
 import type { Mailer } from "./email.ts";
@@ -11,8 +10,6 @@ export interface AuthDeps {
   database: BetterAuthOptions["database"];
   mailer: Mailer;
   log: LogFn;
-  /** Tests point the Turnstile check at a local fake; production uses Cloudflare's siteverify. */
-  siteVerifyURL?: string;
 }
 
 export const BASE_PATH = "/v1/auth";
@@ -42,7 +39,6 @@ function sendLater(deps: AuthDeps, kind: string, to: string, subject: string, te
 }
 
 export function createAuth(config: AuthServiceConfig, deps: AuthDeps) {
-  const host = new URL(config.publicOrigin).hostname;
   return betterAuth({
     appName: "Verba",
     baseURL: `${config.publicOrigin}${BASE_PATH}`,
@@ -86,13 +82,6 @@ export function createAuth(config: AuthServiceConfig, deps: AuthDeps) {
       defaultCookieAttributes: { httpOnly: true, secure: true, sameSite: "lax", path: "/" },
     },
     plugins: [
-      captcha({
-        provider: "cloudflare-turnstile",
-        secretKey: config.turnstile.secretKey,
-        endpoints: ["/sign-up/email", "/sign-in/email", "/request-password-reset", "/send-verification-email"],
-        ...(config.environment === "prod" ? { allowedHostnames: [host] } : {}),
-        ...(deps.siteVerifyURL ? { siteVerifyURLOverride: deps.siteVerifyURL } : {}),
-      }),
       jwt({
         jwks: { keyPairConfig: { alg: "EdDSA", crv: "Ed25519" } },
         jwt: {

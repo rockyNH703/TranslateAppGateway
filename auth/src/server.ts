@@ -17,13 +17,11 @@ function json(res: ServerResponse, status: number, body: unknown): void {
 }
 
 /**
- * The account service: Better Auth under /v1/auth, plus /healthz, /readyz and the public client config the web needs
- * (the Turnstile site key). One request log line per request: method, path without query or tokens, status, time.
+ * The account service: Better Auth under /v1/auth, plus /healthz and /readyz. One request log line per request: method, path without query or tokens, status, time.
  */
 export function createAuthApp(config: AuthServiceConfig, deps: AuthDeps & { ready?: () => Promise<boolean> }) {
   const auth = createAuth(config, deps);
   const handle = toNodeHandler(auth.handler);
-  const clientConfig = { turnstileSiteKey: config.turnstile.siteKey };
 
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     const started = performance.now();
@@ -46,7 +44,6 @@ export function createAuthApp(config: AuthServiceConfig, deps: AuthDeps & { read
       );
       return;
     }
-    if (path === `${BASE_PATH}/client-config` && req.method === "GET") return json(res, 200, clientConfig);
     if (path !== BASE_PATH && !path.startsWith(`${BASE_PATH}/`)) return json(res, 404, { error: { code: "not_found", message: "Not found." } });
     void Promise.resolve(handle(req, res)).catch((error: unknown) => {
       deps.log("error", "auth handler failed", { error: error instanceof Error ? error.name : "unknown" });

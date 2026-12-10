@@ -3,7 +3,7 @@ import { getMigrations } from "better-auth/db/migration";
 import { Pool } from "pg";
 import type { LogFn } from "./auth.ts";
 import { loadAuthConfig } from "./config.ts";
-import { createCaptureMailer, createResendMailer, type Mailer } from "./email.ts";
+import { createCaptureMailer, createOllaStackMailer, withHourlyCap, type Mailer } from "./email.ts";
 import { createAuthApp } from "./server.ts";
 
 /** One JSON line per event on stdout. Callers pass no emails, passwords, tokens or links (see auth.ts, server.ts). */
@@ -35,7 +35,7 @@ const pool = new Pool({ connectionString: config.databaseUrl, max: 4, options: "
 pool.on("error", (error) => jsonLog("warn", "database connection error", { error: error.name }));
 
 const capture = config.email.mode === "capture" ? createCaptureMailer() : null;
-const mailer: Mailer = capture ?? createResendMailer(config.email.resendApiKey, config.email.from);
+const mailer: Mailer = withHourlyCap(capture ?? createOllaStackMailer(config.email.mailToken, config.email.mailboxId), config.email.hourlyCap);
 const app = createAuthApp(config, {
   database: pool,
   mailer,

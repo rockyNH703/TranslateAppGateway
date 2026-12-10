@@ -147,13 +147,17 @@ names in `.env.example` (`SESSIONS_PER_IP_PER_MINUTE`, `REQUESTS_PER_*`, `TTS_*`
 `VITE_API_BASE_URL`; mobile `EXPO_PUBLIC_API_BASE_URL` (EAS env); desktop CSP origins in `tauri.conf.json`.
 
 Accounts (P2): auth service `AUTH_ENVIRONMENT`, `PUBLIC_ORIGIN`, `BETTER_AUTH_SECRET_FILE`, `AUTH_DATABASE_URL_FILE`,
-`TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY_FILE`, `EMAIL_MODE` (`resend`; staging `capture`), `EMAIL_FROM`,
-`RESEND_API_KEY_FILE`; gateway `LEGACY_SESSIONS=false`, `AUTH_JWKS_URL`, `AUTH_ISSUER`, `AUTH_AUDIENCE`,
+`EMAIL_MODE` (`ollastack`; staging `capture`), `OLLASTACK_MAILBOX_ID`, `OLLASTACK_MAIL_TOKEN_FILE`, optional
+`EMAIL_HOURLY_CAP` (200); gateway `LEGACY_SESSIONS=false`, `AUTH_JWKS_URL`, `AUTH_ISSUER`, `AUTH_AUDIENCE`,
 `ASR_SESSION_RECHECK_MS`. `deploy.conf` keys read by `write_env`: `PUBLIC_HOST`, optional `PUBLIC_ORIGIN` (prod must be
-`https://PUBLIC_HOST`), `TURNSTILE_SITE_KEY` (prod: required), `EMAIL_MODE`, `EMAIL_FROM` (prod: required).
-Owner installs in prod, like the OllaLink key (0400, uid 1000): `turnstile_secret` (Turnstile widget secret for the
-production hostname) and `resend_api_key`; `deploy.sh` refuses to deploy without them. Staging gets Cloudflare's
-always-pass Turnstile test keys and captured email: `docker exec translateapp-staging-auth wget -qO- http://127.0.0.1:3001/outbox`.
+`https://PUBLIC_HOST`), `EMAIL_MODE`, `OLLASTACK_MAILBOX_ID` (required with `ollastack`).
+Account email (owner decision 2026-12-10): the owner's OllaStack Agent Mail API (`POST
+https://login.ollastack.com/api/mailboxes/<id>/send`), no third-party email provider, no captcha. The scoped
+`mail.agent` token is installed like the OllaLink key (0400, uid 1000) as `ollastack_mail_token`; `deploy.sh` refuses to
+deploy without it. Abuse controls without a captcha: per-IP limits in the auth service (sign-up 5, verification resend
+and reset requests 3 per 10 min) and at the edge (60/min), mandatory email verification, and a global cap of
+`EMAIL_HOURLY_CAP` account emails per hour. Staging uses captured email:
+`docker exec translateapp-staging-auth wget -qO- http://127.0.0.1:3001/outbox`.
 Contract/load-test token (a verified account's real password over stdin, never argv):
 `printf '{"email":"…","password":"…"}' | docker exec -i <project>-auth node src/opsToken.ts` → `CONTRACT_TOKEN`.
 

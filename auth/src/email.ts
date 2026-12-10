@@ -9,21 +9,45 @@ export interface Mailer {
   send(email: Email): Promise<void>;
 }
 
-const RESEND_URL = "https://api.resend.com/emails";
+const OLLASTACK_URL = "https://login.ollastack.com";
 const SEND_TIMEOUT_MS = 10_000;
+const HOUR_MS = 3_600_000;
 
-/** Sends through Resend's HTTP API. Failures throw without the address or body in the message. */
-export function createResendMailer(apiKey: string, from: string, fetchImpl: typeof fetch = fetch): Mailer {
+/**
+ * Sends through the owner's OllaStack Agent Mail API from one mailbox (POST /api/mailboxes/{id}/send). Failures throw
+ * without the address, the body or the token in the message.
+ */
+export function createOllaStackMailer(token: string, mailboxId: string, fetchImpl: typeof fetch = fetch): Mailer {
+  const url = `${OLLASTACK_URL}/api/mailboxes/${encodeURIComponent(mailboxId)}/send`;
   return {
     async send({ to, subject, text }) {
-      const response = await fetchImpl(RESEND_URL, {
+      const response = await fetchImpl(url, {
         method: "POST",
-        headers: { Authorization: `Bearer ${apiKey}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ from, to: [to], subject, text }),
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ to, subject, text }),
         signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
         redirect: "error",
       });
       if (!response.ok) throw new Error(`email provider status ${response.status}`);
+      const body = (await response.json().catch(() => null)) as { success?: boolean } | null;
+      if (body?.success === false) throw new Error("email provider refused the message");
+    },
+  };
+}
+
+/**
+ * At most maxPerHour account emails leave the service per rolling hour, whoever asks (no captcha guards the forms; the
+ * per-address limits cannot stop many addresses): protects the shared OllaStack sender and its reputation.
+ */
+export function withHourlyCap(mailer: Mailer, maxPerHour: number, now: () => number = Date.now): Mailer {
+  const sentAt: number[] = [];
+  return {
+    async send(email) {
+      const t = now();
+      while (sentAt.length && t - sentAt[0] >= HOUR_MS) sentAt.shift();
+      if (sentAt.length >= maxPerHour) throw new Error("email hourly cap reached");
+      sentAt.push(t);
+      await mailer.send(email);
     },
   };
 }

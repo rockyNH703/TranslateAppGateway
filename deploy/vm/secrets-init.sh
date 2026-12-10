@@ -17,6 +17,6 @@ put_secret gateway_token_secret 1000 "$(openssl rand -base64 48 | tr -d '\n')"
 # Derived from the stored password, so a run interrupted between the two files can simply be repeated.
 put_secret database_url 1000 "postgres://translateapp:$(cat "$ETC_DIR/secrets/db_password")@postgres:5432/translateapp"
 ensure_gw_secrets
-ensure_auth_secrets # prod: turnstile_secret and resend_api_key are installed by the owner, like ollalink_api_key
+ensure_auth_secrets # prod: ollastack_mail_token comes from the owner's OllaStack account, like ollalink_api_key
 [ -e "$ETC_DIR/secrets/ollalink_api_key" ] || log "ollalink_api_key missing: the owner installs it (see the header)"
 [ -e "$ETC_DIR/deploy.conf" ] || log "create $ETC_DIR/deploy.conf with PUBLIC_HOST=<hostname>"

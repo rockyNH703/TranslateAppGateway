@@ -290,8 +290,21 @@ Consequence: the quick tunnel (D-021) serves the **web app only**. Windows, macO
 (named tunnel on the owner's zone, e.g. `translate.namahos.com`, or any domain) before their production builds can be
 made; the Tauri CSP in CB1 (`src-tauri/tauri.conf.json`) currently lists `translate.namahos.com` and must match it.
 
-## 22. Production status (2026-12-08)
-**Web app LIVE** (owner-approved): release `r20261208T044651Z-ac92c9f-60a2bae-ac92c9f` on 10.1.50.94, compose project
+## 22. Production status (2026-12-10)
+**P2 accounts LIVE** (owner-approved, 2026-12-10 06:21 UTC): release `r20261210T061900Z-78bc3c4-ea04839-78bc3c4`
+(edge, gateway, auth, postgres), same quick-tunnel URL, `LEGACY_SESSIONS=false` (POST /v1/session 410), no captcha,
+account email through the OllaStack mailbox `auth@agent.ollastack.com` (owner chose to reuse the unused myos-auth
+mailbox: the account's 3-mailbox limit was reached). Backup taken and pulled off the VM before the deploy. Verified in
+production: 145 checks (headers/CSP, auth boundary and forged tokens, sign-up → real email → verify in Chromium and
+Firefox, translate, TTS, live speech over WSS, sign-out in every tab, revocation ≤ 31 s incl. an open speech socket
+(4401), password reset revoking sessions, phone layout, deletion, brute-force 429, DB roles, content canary absent
+from logs/DB/tmp/fresh backup, rollback target kept, other apps unchanged): 144 passed, 1 explained (a 429 caused by
+the run itself waiting out the sign-up limit). Secret audit: no secret value in git history (both repos, all refs,
+stash), container env, configs, served web files, logs or journal. Known: the very first token after a brand-new
+signing key got one 503 `auth_unavailable` (the gateway had loaded an empty JWKS at start-up and the unknown-kid
+refetch was in cooldown); the client retried. Only a fresh database can repeat it; fix: refetch without cooldown while
+no key is loaded.
+Earlier (2026-12-08) **Web app LIVE** (owner-approved): release `r20261208T044651Z-ac92c9f-60a2bae-ac92c9f` on 10.1.50.94, compose project
 `translateapp` (edge, gateway, postgres; all healthy; ~5/34/34 MB of 48/256/192 MB caps), quick tunnel
 `translateapp-quicktunnel.service`. Current public address: `cat /opt/translateapp/PUBLIC_URL` on the VM (it changes when
 the tunnel restarts; tunnel-sync follows it). Verified through Cloudflare: 11/11 live API checks (translate, SSE, TTS,

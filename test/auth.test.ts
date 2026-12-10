@@ -323,6 +323,27 @@ describe("verification cost", () => {
     }
   });
 
+  it("picks up the first signing key at once when it started with none (no cooldown while no key is loaded)", async () => {
+    // Production 2026-12-10: the gateway started before the auth service had created any key; the first token's
+    // refetch raced the key's creation and the 30 s unknown-kid cooldown turned the next request into a 503.
+    jwks = { keys: [] };
+    const verifier = createJwtVerifier({ jwksUrl: "http://auth.test/jwks", issuer: ISSUER, audience: AUDIENCE }, fakeFetch, () => {});
+    try {
+      await new Promise((r) => setTimeout(r, 10)); // the start-up load finds no usable key
+      const token = await jwt({}, "a");
+      await expect(verifier.verify(token)).rejects.toMatchObject({ status: 503 }); // key not published yet
+      jwks = { keys: [keys.a.jwk] }; // the auth service publishes its first key
+      expect((await verifier.verify(token)).sub).toBe("user-1"); // within the cooldown, still picked up
+      const before = jwksCalls;
+      const unknown = await jwt({}, "stranger", { kid: "kid-unknown" });
+      for (let i = 0; i < 5; i++) await expect(verifier.verify(unknown)).rejects.toMatchObject({ status: 401 });
+      expect(jwksCalls - before).toBeLessThanOrEqual(1); // once keys are loaded, the cooldown applies again
+    } finally {
+      jwks = { keys: [keys.a.jwk] };
+      verifier.close();
+    }
+  });
+
   it("stops accepting cached tokens of a signing key that was removed from the JWKS", async () => {
     jwks = { keys: [keys.a.jwk] };
     const verifier = createJwtVerifier({ jwksUrl: "http://auth.test/jwks", issuer: ISSUER, audience: AUDIENCE }, fakeFetch, () => {});

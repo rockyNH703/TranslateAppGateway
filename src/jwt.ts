@@ -100,7 +100,9 @@ export function createJwtVerifier(auth: AuthConfig, fetchImpl: typeof fetch, log
       }
       if (!ALGORITHMS.includes(header.alg ?? "") || typeof header.kid !== "string") throw invalid();
       let key = keys.get(header.kid);
-      if (!key && Date.now() - lastTriggered >= UNKNOWN_KID_COOLDOWN_MS) {
+      // No cooldown while no key is loaded (start-up before the auth service has created its first key): the in-flight
+      // fetch is shared, so this is at most one JWKS request at a time to the internal auth service.
+      if (!key && (!loaded || Date.now() - lastTriggered >= UNKNOWN_KID_COOLDOWN_MS)) {
         lastTriggered = Date.now();
         await refresh();
         key = keys.get(header.kid);

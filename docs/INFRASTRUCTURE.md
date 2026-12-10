@@ -291,6 +291,17 @@ Consequence: the quick tunnel (D-021) serves the **web app only**. Windows, macO
 made; the Tauri CSP in CB1 (`src-tauri/tauri.conf.json`) currently lists `translate.namahos.com` and must match it.
 
 ## 22. Production status (2026-12-10)
+**Windows app (hosted-frontend shell) LIVE** (2026-12-10 13:22 UTC): release
+`r20261210T132255Z-0c63d0f-18075f0-0c63d0f` (migration 005: audit type `desktop_handoff`). Owner direction: one hosted
+web app, thin native shells (web repo `docs/CLIENTS.md`). Server side: `POST /v1/auth/desktop/handoff|exchange`
+(browser sign-in hand-off, `docs/AUTH.md` §8; hardened after an independent security review: origin / Fetch-Metadata
+wall against login CSRF, code bound to the approving web session, only a SHA-256 of the code stored), webview expose
+list merged (trust-device, Retry-After), edge CSP + CORS for the shell. Verified in production (final runs): edge 41/41,
+API 48/48, Chromium 18/18, Firefox 10/10, parity 33/33, two-step API 23/23 and browser 8/8, desktop hand-off 28/28,
+server/DB 29/29, and the **installed Windows app 32/32** (Verba 0.2.0 NSIS, WebView2 remote debugging). First runs had
+explained misses only (per-IP sign-in / delete limits tripped by back-to-back suites, a check written before Google went
+live, a slow mailbox read in the test harness); 4 leftover test accounts removed. A web deploy reached the installed app
+without reinstalling (index-CM87hW-J.js → index-BS5p34S5.js). Staging: same release, all groups green.
 **Google sign-in LIVE** (2026-12-10): owner created the Google OAuth clients (web, Android, iOS, desktop; one project,
 consent screen published, no logo so no verification needed); web client secret installed, all four client ids in
 `GOOGLE_CLIENT_IDS`; wiring checked 9/9 in production; the owner signed in with Google on the live site (2 Google

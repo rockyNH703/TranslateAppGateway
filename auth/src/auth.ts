@@ -4,6 +4,7 @@ import { jwt } from "better-auth/plugins/jwt";
 import { twoFactor } from "better-auth/plugins/two-factor";
 import { providersOf, socialProviders } from "./identityProviders.ts";
 import { accountSecurity } from "./accountSecurity.ts";
+import { desktopHandoff } from "./desktopHandoff.ts";
 import { createMemorySecurityStore, type SecurityStore } from "./security.ts";
 import type { AuthServiceConfig } from "./config.ts";
 import type { Mailer } from "./email.ts";
@@ -169,6 +170,8 @@ export function createAuth(config: AuthServiceConfig, deps: AuthDeps) {
         twoFactorCookieMaxAge: 600,
         backupCodeOptions: { amount: 10, length: 10, storeBackupCodes: "encrypted" },
       }),
+      // Windows app sign-in through the system browser (one-time code + PKCE).
+      desktopHandoff({ store: security, log: deps.log }),
       // Last, so its after hook sees the final cookies (no bearer copy of a session two-step sign-in replaced).
       bearer({ requireSignature: true }),
       jwt({

@@ -11,8 +11,8 @@ platform. No client keeps its own user store.
 | Platform | Session credential | Where it is kept | Gateway token |
 |---|---|---|---|
 | Web | `__Secure-better-auth.session_token` cookie (HttpOnly, Secure, SameSite=Lax, 7 days sliding) | browser cookie jar, never readable by page script; `get-session` answers without the token; the bearer copy is stripped for browsers | `GET /v1/auth/token` (same origin, cookie) → kept in memory only |
-| Windows / macOS (Tauri) | bearer session token (`token.signature`), from the `set-auth-token` response header of sign-in | OS credential store (Windows Credential Manager / macOS Keychain); never in files or logs | `GET /v1/auth/token` with `Authorization: Bearer <session token>`; origin `tauri://localhost` or `http://tauri.localhost` (CORS allowed, no credentials mode) |
-| Android / iOS | bearer session token, as above (the app sends no Origin and no `Sec-Fetch-*`) | Android Keystore-backed storage / iOS Keychain (expo-secure-store) | same as desktop |
+| Windows (Tauri shell, hosted frontend; macOS the same later) | the web cookie: the shell loads the hosted web app, so the page origin is the web origin | the WebView2 profile's cookie store (HttpOnly: never readable by page script; encrypted at rest by Chromium with Windows DPAPI, per user) | as on the web |
+| Native clients without the hosted page (today's Android / iOS app) | bearer session token (`token.signature`), from the `set-auth-token` response header of sign-in (the app sends no Origin and no `Sec-Fetch-*`; `tauri://localhost` / `http://tauri.localhost` are allowed too, CORS without credentials) | Android Keystore-backed storage / iOS Keychain (expo-secure-store); never in files or logs | `GET /v1/auth/token` with `Authorization: Bearer <session token>` |
 
 Rules for every client:
 - Ask for a new gateway token when the current one is within 30 s of `exp` or after a gateway `401 token_expired`;
@@ -38,6 +38,8 @@ Rules for every client:
 | Sign out one device | `POST /devices/revoke {id}` | Own devices only (`404 DEVICE_NOT_FOUND` otherwise) |
 | Sign out other devices / everywhere | `POST /revoke-other-sessions`, `POST /revoke-sessions` | |
 | Delete account | `POST /delete-user {password}` | Password re-check; sessions, credentials and audit rows go with it |
+| Desktop sign-in, browser half | `POST /desktop/handoff {challenge, state, port}` (signed-in web page) → `{redirect}` | §8; `401` signed out, `400 INVALID_REQUEST`; 10 / min |
+| Desktop sign-in, app half | `POST /desktop/exchange {code, verifier}` → `{user}` + a new session | §8; `400 INVALID_CODE` (expired, used, wrong verifier); 10 / min |
 
 Password policy (sign-up, reset, change): 10–128 characters (`PASSWORD_TOO_SHORT` / `_TOO_LONG`), not on the
 common-password list (`PASSWORD_TOO_COMMON`), not containing the email's name part or the account name
@@ -103,8 +105,10 @@ Google and Apple sign-ins are challenged too (Better Auth alone challenges passw
 Off until the owner's console credentials are installed (`GET /providers` → `{google, apple}`).
 - Web: `POST /sign-in/social {provider, callbackURL, errorCallbackURL, newUserCallbackURL}` → `{url}`; the browser goes to
   the provider and back to `/v1/auth/callback/<provider>`; with two-step verification on, it lands on `/two-factor`.
-- Native: sign in with the platform SDK (Google Sign-In for Android/iOS/desktop, AuthenticationServices on iOS/macOS),
-  then `POST /sign-in/social {provider, idToken:{token, nonce?}}` (no Origin, or the desktop origin) → bearer token or
+- Desktop (Windows; macOS later): Google refuses embedded webviews, so the app signs in through the system browser
+  (§8) with the web flow above; no desktop OAuth client or secret is used, and the app holds none.
+- Mobile apps: sign in with the platform SDK (Google Sign-In for Android/iOS, AuthenticationServices on iOS),
+  then `POST /sign-in/social {provider, idToken:{token, nonce?}}` (no Origin) → bearer token or
   the two-step answer. The ID token's audience must be one of the configured client ids (Google: web, Android, iOS
   clients in `GOOGLE_CLIENT_IDS`; Apple: the Services ID and `APPLE_APP_BUNDLE_IDS`).
 - Linking: Google and Apple vouch for the address, so they join the account with that email. If that account was never
@@ -126,7 +130,10 @@ Owner console setup:
 - `<host>` is today's quick-tunnel name: both consoles must be updated whenever it changes. A stable hostname removes
   that step.
 
-## 7. Native app checklist (Windows, macOS, Android, iOS)
+## 7. Native app checklist (bearer clients: today's Android / iOS app)
+
+Windows (and macOS later) run the hosted web app in a Tauri shell and follow the web rules (cookies, same origin);
+only their browser sign-in (§8) is desktop-specific. The list below is for apps that do not load the hosted page.
 
 1. Store the bearer session token, the trust-device token and nothing else in the OS keystore; never log them.
 2. Sign-in: email + password, or the platform's Google / Apple SDK → ID token → `/sign-in/social`. Handle
@@ -136,5 +143,23 @@ Owner console setup:
 4. `401` from `/token` or `close 4401` on speech: signed out elsewhere → clear content, show Sign in.
 5. Settings: devices (`/devices`, `/devices/revoke`), change password, two-step verification, sign out (`/sign-out`),
    sign out everywhere (`/revoke-sessions`), delete account.
-6. Desktop webviews send their origin (`tauri://localhost` / `http://tauri.localhost`, already allowed); mobile apps send
-   none. Speech WebSocket: subprotocols `verba.v1`, `bearer.<gateway token>`.
+6. Mobile apps send no Origin. Speech WebSocket: subprotocols `verba.v1`, `bearer.<gateway token>`. Response headers a
+   webview client may read (CORS): `set-auth-token`, `set-two-factor-token`, `set-trust-device-token`, `retry-after`,
+   `x-retry-after`.
+
+## 8. Desktop sign-in through the browser (RFC 8252 loopback + RFC 7636 PKCE)
+
+For Google (and anyone who prefers signing in in their browser) the desktop app never shows a provider page itself:
+1. The app makes a random `verifier` (43–128 characters of `[A-Za-z0-9-._~]`), `challenge = base64url(SHA-256(verifier))`
+   and a random `state` (16–128 of `[A-Za-z0-9_-]`); it listens once on `127.0.0.1:<random port>` (5 minutes) and opens
+   `https://<host>/desktop-sign-in?port&challenge&state` in the system browser.
+2. The page signs the user in with any web method (password, Google, two-step), then asks "Sign in to Verba for Windows
+   as <email>?". Continue → `POST /desktop/handoff` → a one-time code (43 characters, 60 s, single use, bound to that
+   account and the challenge; stored in the `verification` table) → the browser goes to
+   `http://127.0.0.1:<port>/callback?code&state` (never another host or path).
+3. The app checks `state`, then `POST /desktop/exchange {code, verifier}`: the code is consumed atomically (a wrong
+   verifier spends it too), the verifier must hash to the challenge, and a new session of its own is created for that
+   account (audit `desktop_handoff`). In the hosted-frontend shell this request is same-origin, so the session arrives as
+   the normal HttpOnly cookie.
+Properties: no client secret in the app; an intercepted code is useless without the verifier; the user confirms the
+hand-off on the web page; the new session appears in Devices and ends with "sign out everywhere" like any other.

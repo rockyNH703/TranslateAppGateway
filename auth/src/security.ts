@@ -37,7 +37,8 @@ export type AuthEventType =
   | "mfa_challenge_passed"
   | "mfa_challenge_failed"
   | "social_sign_in"
-  | "social_linked";
+  | "social_linked"
+  | "desktop_handoff";
 
 export interface AuthEvent {
   userId: string | null;

@@ -85,6 +85,10 @@ grep -qF 'if ($http_cf_connecting_ip != "") { return 404; }' edge.conf.template 
 grep -q '/index.html "no-cache"' edge.conf.template && grep -q 'add_header Cache-Control $index_cache_control always;' edge.conf.template && pass "edge: index.html revalidated (no-cache)" || fail "edge: index.html cacheable"
 grep -q '^  proxy_hide_header X-Content-Type-Options;' edge.conf.template && grep -q '^  proxy_hide_header Referrer-Policy;' edge.conf.template && pass "edge: gateway security headers not duplicated" || fail "edge: duplicate security headers"
 grep -q 'proxy_hide_header\|add_header' <(sed -n '/^  location/,/^  }/p' edge.conf.template) && fail "edge: a location-level add_header/proxy_hide_header drops the server-level ones" || pass "edge: headers set only at server level"
+sed -n '/^map "\$http_origin|/,/^}/p' edge.conf.template | grep -qF '"~^(http://tauri\.localhost|tauri://localhost)\|$" $http_origin;' &&
+  grep -qF '  add_header Access-Control-Allow-Origin $native_shell_origin always;' edge.conf.template &&
+  ! grep -qi 'Access-Control-Allow-Credentials' edge.conf.template &&
+  pass "edge: CORS only for the desktop shell origins, only when upstream sent none, never with credentials" || fail "edge: desktop shell CORS"
 grep -q 'return 30[127] [^;]*\$uri' edge.conf.template && fail "edge: a redirect uses the decoded \$uri (CRLF injection)" || pass "edge: redirects keep the encoded \$request_uri"
 echo "validate: $fails failure(s)"
 exit $((fails > 0))

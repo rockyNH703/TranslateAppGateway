@@ -23,6 +23,13 @@ map $uri $index_cache_control { /index.html "no-cache"; default ""; }
 # During a hostname move (deploy.conf LEGACY_HOSTS) pages on an old name redirect to the public name; the old name's API,
 # assets and live speech keep working, so tabs already open there are not cut off.
 map $host $legacy_page { default 1; __PUBLIC_HOST__ 0; }
+# Verba's desktop shell: its bundled start page (origin http://tauri.localhost or tauri://localhost) probes /healthz before
+# loading the hosted app, and must be able to read the edge's own refusals (413, 429, 502, 504) instead of a bare network
+# error. Added only when the upstream sent no Access-Control-Allow-Origin itself (never two values); no credentials.
+map "$http_origin|$upstream_http_access_control_allow_origin" $native_shell_origin {
+  "~^(http://tauri\.localhost|tauri://localhost)\|$" $http_origin;
+  default "";
+}
 
 # Unknown Host headers (DNS rebinding, scanners) get nothing (SEC-GW-019).
 server {
@@ -47,13 +54,16 @@ server {
   set $auth auth:3000;
 
   # No third-party script or frame: the app loads only its own files (Turnstile removed, owner decision 2026-12-10).
-  add_header Content-Security-Policy "default-src 'self'; script-src 'self'; frame-src 'none'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss://$host; media-src 'self' blob:; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" always;
+  # ipc: / http://ipc.localhost = the desktop shell's native bridge (Tauri IPC) when it hosts this page; a browser has
+  # no such endpoint, and the shell grants it to this exact host only (docs/DESKTOP.md).
+  add_header Content-Security-Policy "default-src 'self'; script-src 'self'; frame-src 'none'; style-src 'self' 'unsafe-inline'; connect-src 'self' wss://$host ipc: http://ipc.localhost; media-src 'self' blob:; img-src 'self' data: blob:; font-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'" always;
   add_header Strict-Transport-Security "max-age=31536000" always;
   add_header X-Content-Type-Options nosniff always;
   add_header Referrer-Policy no-referrer always;
   add_header Permissions-Policy "microphone=(self), camera=(), geolocation=()" always;
   add_header X-Frame-Options DENY always;
   add_header Cache-Control $index_cache_control always;
+  add_header Access-Control-Allow-Origin $native_shell_origin always;
   # The gateway sends these too (for clients that reach it directly); behind the edge only the edge's copy is sent.
   proxy_hide_header X-Content-Type-Options;
   proxy_hide_header Referrer-Policy;

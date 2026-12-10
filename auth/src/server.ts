@@ -50,6 +50,20 @@ const NATIVE_COOKIES = [
   { cookie: "__Secure-better-auth.trust_device", responseHeader: "set-trust-device-token", requestHeader: "x-trust-device-token" },
 ];
 const COOKIE_VALUE = /^[A-Za-z0-9%._~!*'()+/=-]{1,512}$/;
+/** Response headers a desktop webview may read (CORS hides any other): the session, 2FA state, and when to retry. */
+const NATIVE_EXPOSED = ["set-auth-token", ...NATIVE_COOKIES.map((c) => c.responseHeader), "retry-after", "x-retry-after"];
+
+/** Sets the desktop app's expose list and keeps it whole: Better Auth's bearer plugin sets its own, which would replace it. */
+function exposeToNativeApp(res: ServerResponse): void {
+  const setHeader = res.setHeader.bind(res);
+  const merge = (value: unknown) => {
+    const names = [...String(res.getHeader("access-control-expose-headers") ?? "").split(","), ...String(value).split(",")];
+    return [...new Set(names.map((n) => n.trim().toLowerCase()).filter(Boolean))].join(", ");
+  };
+  res.setHeader = ((key: string, value: number | string | readonly string[]) =>
+    setHeader(key, key.toLowerCase() === "access-control-expose-headers" ? merge(value) : value)) as typeof res.setHeader;
+  res.setHeader("Access-Control-Expose-Headers", NATIVE_EXPOSED.join(", "));
+}
 
 function bridgeNativeCookies(req: IncomingMessage, res: ServerResponse, publicOrigin: string): void {
   const extra: string[] = [];
@@ -127,7 +141,7 @@ export function createAuthApp(config: AuthServiceConfig, deps: AuthDeps & { read
         });
         return res.end();
       }
-      res.setHeader("Access-Control-Expose-Headers", ["set-auth-token", ...NATIVE_COOKIES.map((c) => c.responseHeader)].join(", "));
+      exposeToNativeApp(res);
     }
     // The bearer copy of the session token (set-auth-token) and the 2FA cookies' header copies go to native apps
     // only: a browser page (it sends an Origin or Sec-Fetch-* headers) keeps them in HttpOnly cookies.

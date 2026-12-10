@@ -291,6 +291,11 @@ Consequence: the quick tunnel (D-021) serves the **web app only**. Windows, macO
 made; the Tauri CSP in CB1 (`src-tauri/tauri.conf.json`) currently lists `translate.namahos.com` and must match it.
 
 ## 22. Production status (2026-12-10)
+**Central auth complete for web, native-ready** (2026-12-10 09:33 UTC): release `r20261210T093342Z-9e43669-0263703-9e43669`
+(migration 004). Live and verified in production, 210/210 checks: two-step verification (API 23/23, real browser 8/8),
+devices / change password / per-network throttle / native bearer / token hygiene (33/33), the earlier groups (48 + 18 + 41
++ 10) and server checks 29/29; backup taken and pulled off the VM first; no test account left. Google and Apple sign-in
+are deployed but off until the owner installs console credentials (docs/AUTH.md §6). Contracts: docs/AUTH.md.
 **P2 accounts LIVE** (owner-approved, 2026-12-10 06:21 UTC): release `r20261210T061900Z-78bc3c4-ea04839-78bc3c4`
 (edge, gateway, auth, postgres), same quick-tunnel URL, `LEGACY_SESSIONS=false` (POST /v1/session 410), no captcha,
 account email through the OllaStack mailbox `auth@agent.ollastack.com` (owner chose to reuse the unused myos-auth

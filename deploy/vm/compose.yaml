@@ -94,8 +94,16 @@ services:
       EMAIL_MODE: ${EMAIL_MODE:?}
       OLLASTACK_MAILBOX_ID: ${OLLASTACK_MAILBOX_ID:-}
       OLLASTACK_MAIL_TOKEN_FILE: /run/secrets/ollastack_mail_token
+      # Google / Apple sign-in: on only when deploy.conf has their ids (the secret files hold "unset" otherwise).
+      GOOGLE_CLIENT_IDS: ${GOOGLE_CLIENT_IDS:-}
+      GOOGLE_CLIENT_SECRET_FILE: /run/secrets/google_client_secret
+      APPLE_SERVICES_ID: ${APPLE_SERVICES_ID:-}
+      APPLE_TEAM_ID: ${APPLE_TEAM_ID:-}
+      APPLE_KEY_ID: ${APPLE_KEY_ID:-}
+      APPLE_APP_BUNDLE_IDS: ${APPLE_APP_BUNDLE_IDS:-}
+      APPLE_PRIVATE_KEY_FILE: /run/secrets/apple_private_key
       NODE_OPTIONS: --max-old-space-size=96
-    secrets: [better_auth_secret, auth_database_url, ollastack_mail_token]
+    secrets: [better_auth_secret, auth_database_url, ollastack_mail_token, google_client_secret, apple_private_key]
     tmpfs: [/tmp]
     mem_limit: 160m
     memswap_limit: 160m
@@ -154,6 +162,8 @@ secrets:
   db_password: { file: "${ETC_DIR}/secrets/db_password" }                   # uid 999 (postgres)
   better_auth_secret: { file: "${ETC_DIR}/secrets/better_auth_secret" }     # uid 1000, cookie signing + JWT key encryption
   auth_database_url: { file: "${ETC_DIR}/secrets/auth_database_url" }       # uid 1000, role auth_rw
+  google_client_secret: { file: "${ETC_DIR}/secrets/google_client_secret" } # uid 1000, Google OAuth client secret or "unset"
+  apple_private_key: { file: "${ETC_DIR}/secrets/apple_private_key" }       # uid 1000, Sign in with Apple .p8 key or "unset"
   ollastack_mail_token: { file: "${ETC_DIR}/secrets/ollastack_mail_token" } # uid 1000, OllaStack mail.agent token (owner's account)
 
 networks:

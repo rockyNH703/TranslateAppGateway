@@ -7,7 +7,7 @@
  */
 import type { Email } from "./email.ts";
 
-export type AuthEmailKind = "verify" | "reset" | "password-changed";
+export type AuthEmailKind = "verify" | "reset" | "password-changed" | "mfa-on" | "mfa-off" | "mfa-codes";
 
 interface Copy {
   subject: string;
@@ -37,6 +37,33 @@ const COPY: Record<AuthEmailKind, Copy> = {
     intro: "Someone asked to reset the password of your Verba account. Choose a new one with the button below.",
     button: "Choose a new password",
     note: "This link works once, for one hour. After the change you're signed out everywhere. If it wasn't you, ignore this email: your password stays the same.",
+  },
+  "mfa-on": {
+    subject: "Two-step verification is on",
+    preheader: "Your Verba account now asks for a code from your authenticator app.",
+    eyebrow: "Security notice",
+    heading: "Two-step verification is on",
+    intro: "Your Verba account now asks for a code from your authenticator app when you sign in. Keep your backup codes somewhere safe.",
+    button: "Reset my password",
+    note: "If this wasn't you, reset your password now: someone may have your password.",
+  },
+  "mfa-off": {
+    subject: "Two-step verification was turned off",
+    preheader: "Your Verba account no longer asks for a code when you sign in.",
+    eyebrow: "Security notice",
+    heading: "Two-step verification was turned off",
+    intro: "Your Verba account no longer asks for a code from your authenticator app when you sign in.",
+    button: "Reset my password",
+    note: "If this wasn't you, reset your password now and turn two-step verification on again.",
+  },
+  "mfa-codes": {
+    subject: "New Verba backup codes",
+    preheader: "New backup codes were created for your Verba account; the old ones no longer work.",
+    eyebrow: "Security notice",
+    heading: "New backup codes were created",
+    intro: "New backup codes for two-step verification were created for your Verba account. The old ones no longer work.",
+    button: "Reset my password",
+    note: "If this wasn't you, reset your password now.",
   },
   // Security notice after a password change or reset; its button leads to "Forgot password" (no token in it).
   "password-changed": {

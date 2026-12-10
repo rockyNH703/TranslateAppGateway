@@ -168,6 +168,11 @@ AUTH_ENVIRONMENT=$ENVIRONMENT
 PUBLIC_ORIGIN=$origin
 EMAIL_MODE=$email_mode
 OLLASTACK_MAILBOX_ID=$mailbox_id
+GOOGLE_CLIENT_IDS=$(conf_value GOOGLE_CLIENT_IDS)
+APPLE_SERVICES_ID=$(conf_value APPLE_SERVICES_ID)
+APPLE_TEAM_ID=$(conf_value APPLE_TEAM_ID)
+APPLE_KEY_ID=$(conf_value APPLE_KEY_ID)
+APPLE_APP_BUNDLE_IDS=$(conf_value APPLE_APP_BUNDLE_IDS)
 EOF
 }
 
@@ -214,6 +219,9 @@ ensure_auth_secrets() {
   if [ "$ENVIRONMENT" = staging ]; then
     put_secret ollastack_mail_token 1000 "unused-in-capture-mode"
   fi
+  # Social sign-in stays off until the operator replaces these with the owner's credentials (and sets the ids).
+  put_secret google_client_secret 1000 "unset"
+  put_secret apple_private_key 1000 "unset"
 }
 
 # conf_value <KEY> [default]: one value from deploy.conf; only plain characters, so it is safe in the compose .env.
@@ -221,7 +229,7 @@ conf_value() {
   local v
   v=$(sed -n "s/^$1=//p" "$ETC_DIR/deploy.conf" | tail -n 1)
   v=${v:-${2:-}}
-  [[ "$v" =~ ^[A-Za-z0-9._:/@\<\>\ +-]*$ ]] || die "$1 in $ETC_DIR/deploy.conf has characters that are not allowed"
+  [[ "$v" =~ ^[A-Za-z0-9._:/@\<\>\ +,-]*$ ]] || die "$1 in $ETC_DIR/deploy.conf has characters that are not allowed"
   printf '%s' "$v"
 }
 

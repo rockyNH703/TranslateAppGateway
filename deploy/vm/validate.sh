@@ -65,7 +65,7 @@ grep -q 'DATABASE_URL_FILE: /run/secrets/gateway_database_url' compose.yaml &&
 # Accounts (P2): the auth service connects as auth_rw only; the gateway accepts account tokens only; the reset token in
 # the path is never logged; the account route is rate-limited and, in prod, only reachable through the tunnel.
 grep -q 'AUTH_DATABASE_URL_FILE: /run/secrets/auth_database_url' compose.yaml &&
-  grep -q '^    secrets: \[better_auth_secret, auth_database_url, ollastack_mail_token]$' compose.yaml &&
+  grep -q '^    secrets: \[better_auth_secret, auth_database_url, ollastack_mail_token, google_client_secret, apple_private_key]$' compose.yaml &&
   pass "auth connects as auth_rw (auth_database_url), not the owner" || fail "auth database secret"
 grep -q 'LEGACY_SESSIONS: "false"' compose.yaml && grep -q 'AUTH_JWKS_URL: http://auth:3000/v1/auth/jwks' compose.yaml &&
   pass "gateway: accounts mandatory (no legacy sessions)" || fail "gateway legacy sessions or JWKS"

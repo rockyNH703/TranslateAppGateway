@@ -1,6 +1,8 @@
 import { betterAuth, type BetterAuthOptions } from "better-auth";
 import { bearer } from "better-auth/plugins/bearer";
 import { jwt } from "better-auth/plugins/jwt";
+import { twoFactor } from "better-auth/plugins/two-factor";
+import { providersOf, socialProviders } from "./identityProviders.ts";
 import { accountSecurity } from "./accountSecurity.ts";
 import { createMemorySecurityStore, type SecurityStore } from "./security.ts";
 import type { AuthServiceConfig } from "./config.ts";
@@ -16,6 +18,10 @@ export interface AuthDeps {
   log: LogFn;
   /** Throttle, audit events and purge (migration 003); in memory when absent (tests). */
   security?: SecurityStore;
+  /** Apple's client secret (an ES256 JWT made from the .p8 key at start-up); null without Apple sign-in. */
+  appleSecret?: string | null;
+  /** Tests only: Better Auth provider overrides (e.g. a fake ID-token check). */
+  providerOverrides?: Record<string, Record<string, unknown>>;
 }
 
 export const BASE_PATH = "/v1/auth";
@@ -38,6 +44,12 @@ const RATE_RULES = {
   "/revoke-sessions": { window: 60, max: 10 },
   "/revoke-other-sessions": { window: 60, max: 10 },
   "/devices": { window: 60, max: 30 },
+  "/two-factor/verify-totp": { window: 60, max: 10 },
+  "/two-factor/verify-backup-code": { window: 60, max: 10 },
+  "/two-factor/enable": { window: 600, max: 10 },
+  "/two-factor/disable": { window: 600, max: 10 },
+  "/two-factor/generate-backup-codes": { window: 600, max: 10 },
+  "/sign-in/social": { window: 60, max: 20 },
 };
 
 /** Sends an account email without making the response wait (timing would reveal whether an address exists). */
@@ -56,7 +68,37 @@ export function createAuth(config: AuthServiceConfig, deps: AuthDeps) {
     void security
       .recordEvent({ type, userId, ip: request?.headers.get("x-forwarded-for") ?? null, userAgent: request?.headers.get("user-agent") ?? null })
       .catch(() => deps.log("warn", "auth event not recorded", { type }));
+  const appleSecret = deps.appleSecret ?? null;
+  const social = socialProviders(config, appleSecret) as Record<string, Record<string, unknown>>;
+  for (const [id, extra] of Object.entries(deps.providerOverrides ?? {})) social[id] = { ...(social[id] ?? { clientId: "test", clientSecret: "test" }), ...extra };
+  const notifyMfa = (kind: "mfa-on" | "mfa-off" | "mfa-codes", user: { email: string }) =>
+    sendLater(deps, config.publicOrigin, kind, user.email, `${config.publicOrigin}/forgot-password`);
   return betterAuth({
+    socialProviders: social,
+    account: {
+      // Google and Apple vouch for the address, so their sign-in joins the account with that email.
+      // requireLocalEmailVerified off: an unverified local account (maybe a squatter) is joined, and databaseHooks
+      // below first removes its password and sessions, so the inbox owner gets the account, not the squatter.
+      accountLinking: { enabled: true, trustedProviders: ["google", "apple"], requireLocalEmailVerified: false },
+    },
+    databaseHooks: {
+      account: {
+        create: {
+          // A social login joining an account whose email was never verified: that password was set by someone who
+          // never proved the inbox (a squatter). Drop it and its sessions before the real owner's account is linked.
+          before: async (account, ctx) => {
+            if (account.providerId === "credential" || !ctx) return;
+            const user = await ctx.context.internalAdapter.findUserById(account.userId);
+            if (!user || user.emailVerified) return;
+            for (const a of await ctx.context.internalAdapter.findAccounts(user.id)) if (a.providerId === "credential") await ctx.context.internalAdapter.deleteAccount(a.id);
+            const tokens = (await ctx.context.internalAdapter.listSessions(user.id)).map((s) => s.token);
+            if (tokens.length) await ctx.context.internalAdapter.deleteSessions(tokens);
+            await ctx.context.internalAdapter.updateUser(user.id, { emailVerified: true });
+            void security.recordEvent({ type: "social_linked", userId: user.id, ip: null, userAgent: null }).catch(() => {});
+          },
+        },
+      },
+    },
     appName: "Verba",
     baseURL: `${config.publicOrigin}${BASE_PATH}`,
     basePath: BASE_PATH,
@@ -117,8 +159,18 @@ export function createAuth(config: AuthServiceConfig, deps: AuthDeps) {
     plugins: [
       // Native apps: Authorization: Bearer <signed session token> instead of the cookie (server.ts keeps the
       // set-auth-token copy away from browser pages).
+      accountSecurity({ store: security, log: deps.log, publicOrigin: config.publicOrigin, notifyPasswordChanged, notify: notifyMfa, providers: providersOf(config, appleSecret) }),
+      // Two-step verification: TOTP authenticator app + 10 single-use backup codes (stored encrypted). Accounts
+      // without a password (Google/Apple only) manage it from a fresh session.
+      twoFactor({
+        issuer: "Verba",
+        allowPasswordless: true,
+        trustDeviceMaxAge: 30 * DAY_S,
+        twoFactorCookieMaxAge: 600,
+        backupCodeOptions: { amount: 10, length: 10, storeBackupCodes: "encrypted" },
+      }),
+      // Last, so its after hook sees the final cookies (no bearer copy of a session two-step sign-in replaced).
       bearer({ requireSignature: true }),
-      accountSecurity({ store: security, log: deps.log, publicOrigin: config.publicOrigin, notifyPasswordChanged }),
       jwt({
         jwks: { keyPairConfig: { alg: "EdDSA", crv: "Ed25519" } },
         jwt: {

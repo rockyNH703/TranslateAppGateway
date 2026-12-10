@@ -36,6 +36,7 @@ report("can read its own tables", (await refused('SELECT 1 FROM auth."user" LIMI
 report("can use its security tables (migration 003)", (await refused("SELECT 1 FROM auth.login_throttle LIMIT 1")) === null && (await refused("SELECT 1 FROM auth.auth_events LIMIT 1")) === null);
 const purged = await createPgSecurityStore(pool).purge().then((r) => r, () => null);
 report("purge runs as auth_rw", purged !== null, purged ?? {});
+report("can use the two-factor table (migration 004)", (await refused('SELECT 1 FROM auth."twoFactor" LIMIT 1')) === null);
 
 const auth = createAuth(config, { database: pool, mailer: createCaptureMailer(), log: () => {} });
 const { toBeCreated, toBeAdded } = await getMigrations(auth.options);

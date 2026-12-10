@@ -78,3 +78,63 @@ common-password list (`PASSWORD_TOO_COMMON`), not containing the email's name pa
 | Email proof | 8-digit codes | links (1 h) | **kept links**: a code adds typing on every platform without a security gain here; a link verifies in a browser on any device |
 | Google / Apple / MFA | Google; no MFA (its F-04) | email + password (owner decision D1) | **not added**: needs the owner's decision (Apple Sign-In becomes mandatory on iOS once Google is offered). MFA (TOTP via Better Auth's `twoFactor`) is the recommended next step |
 | Session cap | 2 per account | none | **not added**: 5 platforms need more; the device list covers the risk |
+
+## 5. Two-step verification (TOTP)
+
+Authenticator-app codes (RFC 6238, 6 digits, 30 s, issuer `Verba`) plus 10 single-use backup codes, stored encrypted
+(Better Auth `twoFactor`, table `auth."twoFactor"`, migration 004). Off until the first code is verified.
+
+| Step | Request | Notes |
+|---|---|---|
+| Turn on | `POST /two-factor/enable {password}` → `{totpURI, backupCodes[10]}` | Show the QR of `totpURI` and the codes once; password omitted for Google/Apple-only accounts |
+| Confirm | `POST /two-factor/verify-totp {code}` (signed in) | Turns it on; notice email |
+| Sign in | `POST /sign-in/email` (or Google/Apple) → `200 {twoFactorRedirect:true, twoFactorMethods:["totp"]}`, no session; a 10-minute pending state | Web: signed `two_factor` cookie. Native: `set-two-factor-token` header, sent back as `X-Two-Factor-Token` |
+| Second step | `POST /two-factor/verify-totp {code, trustDevice?}` or `POST /two-factor/verify-backup-code {code, trustDevice?}` | Session (web cookie / native `set-auth-token`); `trustDevice` skips the code on that device for 30 days (native: `set-trust-device-token` / `X-Trust-Device-Token`) |
+| New backup codes | `POST /two-factor/generate-backup-codes {password}` | Old codes stop working; notice email |
+| Turn off | `POST /two-factor/disable {password}` | Notice email |
+
+Limits: 10 code attempts per minute per address, Better Auth's per-pending-sign-in attempt counter and account lock,
+the per-account password re-check limit. Errors: `INVALID_CODE`, `INVALID_BACKUP_CODE`, `INVALID_TWO_FACTOR_COOKIE`
+(pending step expired: sign in again), `TOO_MANY_ATTEMPTS_REQUEST_NEW_CODE`, `ACCOUNT_TEMPORARILY_LOCKED`.
+Google and Apple sign-ins are challenged too (Better Auth alone challenges password sign-ins only).
+
+## 6. Google and Sign in with Apple
+
+Off until the owner's console credentials are installed (`GET /providers` → `{google, apple}`).
+- Web: `POST /sign-in/social {provider, callbackURL, errorCallbackURL, newUserCallbackURL}` → `{url}`; the browser goes to
+  the provider and back to `/v1/auth/callback/<provider>`; with two-step verification on, it lands on `/two-factor`.
+- Native: sign in with the platform SDK (Google Sign-In for Android/iOS/desktop, AuthenticationServices on iOS/macOS),
+  then `POST /sign-in/social {provider, idToken:{token, nonce?}}` (no Origin, or the desktop origin) → bearer token or
+  the two-step answer. The ID token's audience must be one of the configured client ids (Google: web, Android, iOS
+  clients in `GOOGLE_CLIENT_IDS`; Apple: the Services ID and `APPLE_APP_BUNDLE_IDS`).
+- Linking: Google and Apple vouch for the address, so they join the account with that email. If that account was never
+  verified (a possible squatter), its password and sessions are removed first.
+- Deleting a Google/Apple-only account needs a session less than 24 h old (no password exists); accounts with a
+  password always need it (`PASSWORD_REQUIRED`).
+
+Server settings (deploy.conf + secret files): `GOOGLE_CLIENT_IDS` (web id first, comma-separated) +
+`secrets/google_client_secret`; `APPLE_SERVICES_ID`, `APPLE_TEAM_ID`, `APPLE_KEY_ID`, `APPLE_APP_BUNDLE_IDS` +
+`secrets/apple_private_key` (.p8). The Apple client secret is made from the key at start-up (valid 150 days; the
+service restarts itself after 140).
+
+Owner console setup:
+- Google Cloud → OAuth consent screen (External, `openid email profile`, published) → OAuth client "Web application":
+  origin `https://<host>`, redirect `https://<host>/v1/auth/callback/google`. Later: Android client (package name +
+  SHA-1 of the signing key) and iOS client (bundle id); add their ids to `GOOGLE_CLIENT_IDS`.
+- Apple Developer → Services ID with Sign in with Apple (domain `<host>`, return URL
+  `https://<host>/v1/auth/callback/apple`), a Sign in with Apple key (.p8), the app id(s) with the capability; Team ID.
+- `<host>` is today's quick-tunnel name: both consoles must be updated whenever it changes. A stable hostname removes
+  that step.
+
+## 7. Native app checklist (Windows, macOS, Android, iOS)
+
+1. Store the bearer session token, the trust-device token and nothing else in the OS keystore; never log them.
+2. Sign-in: email + password, or the platform's Google / Apple SDK → ID token → `/sign-in/social`. Handle
+   `twoFactorRedirect` (code screen, backup code, trust device). Handle `403 EMAIL_NOT_VERIFIED` (verification links
+   open in the browser) and `429` with `Retry-After`.
+3. Before each gateway call: a gateway token from `GET /token` (Bearer); refresh near `exp` or on `401 token_expired`.
+4. `401` from `/token` or `close 4401` on speech: signed out elsewhere → clear content, show Sign in.
+5. Settings: devices (`/devices`, `/devices/revoke`), change password, two-step verification, sign out (`/sign-out`),
+   sign out everywhere (`/revoke-sessions`), delete account.
+6. Desktop webviews send their origin (`tauri://localhost` / `http://tauri.localhost`, already allowed); mobile apps send
+   none. Speech WebSocket: subprotocols `verba.v1`, `bearer.<gateway token>`.

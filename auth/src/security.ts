@@ -30,7 +30,14 @@ export type AuthEventType =
   | "password_changed"
   | "password_reset"
   | "sessions_revoked"
-  | "account_deleted";
+  | "account_deleted"
+  | "mfa_enabled"
+  | "mfa_disabled"
+  | "mfa_backup_codes_regenerated"
+  | "mfa_challenge_passed"
+  | "mfa_challenge_failed"
+  | "social_sign_in"
+  | "social_linked";
 
 export interface AuthEvent {
   userId: string | null;

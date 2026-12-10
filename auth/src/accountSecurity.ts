@@ -18,6 +18,7 @@
 import type { BetterAuthPlugin } from "better-auth";
 import { APIError, createAuthEndpoint, createAuthMiddleware, getSessionFromCtx, isAPIError, sensitiveSessionMiddleware } from "better-auth/api";
 import { deleteSessionCookie, setRequestCookie } from "better-auth/cookies";
+import { generateRandomString } from "better-auth/crypto";
 import * as z from "zod";
 import {
   type AuthEventType,
@@ -69,16 +70,40 @@ export interface AccountSecurityOptions {
   log: LogFn;
   publicOrigin: string;
   notifyPasswordChanged: (user: { email: string }) => void;
+  /** Security notices for two-step verification changes. */
+  notify?: (kind: "mfa-on" | "mfa-off" | "mfa-codes", user: { email: string }) => void;
+  /** Which social providers are configured (GET /providers). */
+  providers?: { google: boolean; apple: boolean };
 }
 
-export function accountSecurity({ store, log, publicOrigin, notifyPasswordChanged }: AccountSecurityOptions): BetterAuthPlugin {
+const TWO_FACTOR_PENDING_S = 600;
+const SOCIAL_PATHS = ["/callback/:id", "/sign-in/social", "/oauth2/callback/:providerId"];
+
+/**
+ * Better Auth's twoFactor plugin challenges password sign-ins only. A user who turned two-step verification on must
+ * also be challenged after Google or Apple: the fresh session is dropped and the same pending-2FA state (signed
+ * cookie + verification rows, 10 minutes) is created as for a password sign-in, so /two-factor/verify-* finish it.
+ */
+async function challengeInsteadOfSession(ctx: any, userId: string, sessionToken: string): Promise<void> {
+  deleteSessionCookie(ctx, true);
+  await ctx.context.internalAdapter.deleteSession(sessionToken);
+  ctx.context.setNewSession(null);
+  const cookie = ctx.context.createAuthCookie("two_factor", { maxAge: TWO_FACTOR_PENDING_S });
+  const identifier = `2fa-${generateRandomString(20)}`;
+  const expiresAt = new Date(Date.now() + TWO_FACTOR_PENDING_S * 1000);
+  await ctx.context.internalAdapter.createVerificationValue({ value: userId, identifier, expiresAt });
+  await ctx.context.internalAdapter.createVerificationValue({ value: "0", identifier: `2fa-attempts-${identifier}`, expiresAt });
+  await ctx.setSignedCookie(cookie.name, identifier, ctx.context.secret, cookie.attributes);
+}
+
+export function accountSecurity({ store, log, publicOrigin, notifyPasswordChanged, notify, providers = { google: false, apple: false } }: AccountSecurityOptions): BetterAuthPlugin {
   // Per request: who made it and which throttle keys it reserved (read again in the after hooks).
   const actor = new WeakMap<object, User>();
   const reserved = new WeakMap<object, string[]>();
   let failureEvents = { minute: 0, count: 0 };
 
   const record = (ctx: HookCtx, type: AuthEventType, userId: string | null) => {
-    if (type === "sign_in_failed" || type === "sign_in_throttled") {
+    if (type === "sign_in_failed" || type === "sign_in_throttled" || type === "mfa_challenge_failed") {
       const minute = Math.floor(Date.now() / 60_000);
       if (failureEvents.minute !== minute) failureEvents = { minute, count: 0 };
       if (++failureEvents.count > FAILURE_EVENTS_PER_MINUTE) return; // a flood is visible in the edge log; the table stays small
@@ -180,13 +205,21 @@ export function accountSecurity({ store, log, publicOrigin, notifyPasswordChange
             if (!user) return; // the endpoint answers 401
             const b = (c.body ?? {}) as Record<string, unknown>;
             if (c.path === "/change-password") refusePassword(b.newPassword, user.email, user.name);
+            // Better Auth deletes a password account without the password when the session is fresh; Verba always
+            // asks for it when the account has one (Google/Apple-only accounts rely on the fresh session).
+            if (c.path === "/delete-user" && typeof b.password !== "string") {
+              const accounts = await c.context.internalAdapter.findAccounts(user.id);
+              if (accounts.some((a: { providerId: string }) => a.providerId === "credential")) {
+                throw new APIError("BAD_REQUEST", { code: "PASSWORD_REQUIRED", message: "Enter your password to delete your account." });
+              }
+            }
             const r = await reserve(c, throttleKey(c.context.secret as string, "reauth", user.id), THROTTLE_MAX_REAUTH);
             if (r.over) tooMany(r.windowStart);
             if (c.path === "/change-password") return { context: { body: { ...b, revokeOtherSessions: true } } };
           }),
         },
         {
-          matcher: (ctx) => SESSION_PATHS.includes(ctx.path ?? ""),
+          matcher: (ctx) => SESSION_PATHS.includes(ctx.path ?? "") || (ctx.path ?? "").startsWith("/two-factor/"),
           handler: createAuthMiddleware(async (ctx) => {
             await sessionUser(ctx as unknown as HookCtx);
           }),
@@ -239,6 +272,61 @@ export function accountSecurity({ store, log, publicOrigin, notifyPasswordChange
           }),
         },
         {
+          // Two-step verification: setup, sign-in challenge, management (events + security notices).
+          matcher: (ctx) => (ctx.path ?? "").startsWith("/two-factor/"),
+          handler: createAuthMiddleware(async (ctx) => {
+            const c = ctx as unknown as HookCtx & { context: Record<string, any> };
+            const before = c.request ? actor.get(c.request) as (User & { twoFactorEnabled?: boolean }) | undefined : undefined;
+            const isVerify = c.path === "/two-factor/verify-totp" || c.path === "/two-factor/verify-backup-code";
+            if (failed(c)) {
+              if (isVerify && !before) record(c, "mfa_challenge_failed", null);
+              return;
+            }
+            if (isVerify && !before) {
+              record(c, "mfa_challenge_passed", c.context.newSession?.user?.id ?? null); // sign-in finished
+              return;
+            }
+            if (!before) return;
+            if (c.path === "/two-factor/verify-totp" && !before.twoFactorEnabled) {
+              record(c, "mfa_enabled", before.id); // first verified code: the setup is complete
+              notify?.("mfa-on", before);
+            } else if (c.path === "/two-factor/disable") {
+              record(c, "mfa_disabled", before.id);
+              notify?.("mfa-off", before);
+            } else if (c.path === "/two-factor/generate-backup-codes") {
+              record(c, "mfa_backup_codes_regenerated", before.id);
+              notify?.("mfa-codes", before);
+            }
+          }),
+        },
+        {
+          // Google / Apple: same two-step challenge as a password sign-in when the account has it on.
+          matcher: (ctx) => SOCIAL_PATHS.includes(ctx.path ?? ""),
+          handler: createAuthMiddleware(async (ctx) => {
+            const c = ctx as unknown as HookCtx & { context: Record<string, any> };
+            const session = c.context.newSession as { user: { id: string; twoFactorEnabled?: boolean }; session: { token: string } } | null;
+            if (!session) return;
+            if (!session.user.twoFactorEnabled) {
+              record(c, "social_sign_in", session.user.id);
+              return;
+            }
+            await challengeInsteadOfSession(ctx, session.user.id, session.session.token);
+            if (c.path === "/sign-in/social" && !isAPIError(c.context.returned)) {
+              return ctx.json({ twoFactorRedirect: true, twoFactorMethods: ["totp"] }); // native ID-token sign-in
+            }
+            // Browser redirect flow: continue on the app's two-step screen, keeping only a relative next path.
+            const location = isAPIError(c.context.returned) ? String((c.context.returned as any).headers?.get?.("location") ?? "") : "";
+            let next = "/";
+            try {
+              const u = new URL(location, publicOrigin);
+              if (u.origin === publicOrigin) next = `${u.pathname}${u.search}`;
+            } catch {
+              /* keep / */
+            }
+            throw (ctx as any).redirect(`${publicOrigin}/two-factor?next=${encodeURIComponent(next)}`);
+          }),
+        },
+        {
           // The session token never reaches page script: the browser holds it in an HttpOnly cookie, native apps in
           // their keychain (bearer); nobody needs it echoed in JSON.
           matcher: (ctx) => ctx.path === "/get-session",
@@ -252,6 +340,8 @@ export function accountSecurity({ store, log, publicOrigin, notifyPasswordChange
       ],
     },
     endpoints: {
+      // Which sign-in methods the clients should offer (no secrets).
+      listProviders: createAuthEndpoint("/providers", { method: "GET" }, async (ctx) => ctx.json(providers)),
       listDevices: createAuthEndpoint("/devices", { method: "GET", use: [sensitiveSessionMiddleware] }, async (ctx) => {
         const { session } = ctx.context.session;
         const now = Date.now();

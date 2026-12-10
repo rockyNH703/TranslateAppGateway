@@ -21,6 +21,10 @@ export interface AuthServiceConfig {
    * a bearer session token instead of cookies. Mobile apps send no Origin. Web stays cookie-only.
    */
   nativeOrigins: string[];
+  /** Google sign-in: web client id first, then the Android/iOS client ids accepted in native ID tokens. */
+  google: { clientIds: string[]; clientSecret: string } | null;
+  /** Sign in with Apple: the Services ID (web), team, key (.p8) and the app bundle ids accepted in native ID tokens. */
+  apple: { servicesId: string; teamId: string; keyId: string; privateKey: string; bundleIds: string[] } | null;
   /** Account emails: OllaStack token (mail.agent send scope) and the sending mailbox; hourlyCap bounds all sends. */
   email: { mode: EmailMode; mailToken: string; mailboxId: string; hourlyCap: number };
 }
@@ -77,6 +81,23 @@ export function loadAuthConfig(env: Env = process.env): AuthServiceConfig {
   const port = Number(env.PORT?.trim() || 3000);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("PORT must be an integer from 0 to 65535");
 
+  // Social sign-in: each provider is on only when all of its settings are present (the owner's console credentials).
+  const list = (v: string | undefined) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  const googleIds = list(env.GOOGLE_CLIENT_IDS);
+  const googleSecret = googleIds.length ? secret(env, "GOOGLE_CLIENT_SECRET") : "";
+  if (googleIds.length && !googleSecret) throw new Error("GOOGLE_CLIENT_SECRET is required with GOOGLE_CLIENT_IDS");
+  for (const id of googleIds) if (!/^[0-9]+-[a-z0-9]+\.apps\.googleusercontent\.com$/.test(id)) throw new Error("GOOGLE_CLIENT_IDS must be Google OAuth client ids");
+  const apple = {
+    servicesId: env.APPLE_SERVICES_ID?.trim() ?? "",
+    teamId: env.APPLE_TEAM_ID?.trim() ?? "",
+    keyId: env.APPLE_KEY_ID?.trim() ?? "",
+    privateKey: env.APPLE_SERVICES_ID?.trim() ? secret(env, "APPLE_PRIVATE_KEY") : "",
+    bundleIds: list(env.APPLE_APP_BUNDLE_IDS),
+  };
+  const appleParts = [apple.servicesId, apple.teamId, apple.keyId, apple.privateKey].filter(Boolean).length;
+  if (appleParts > 0 && appleParts < 4) throw new Error("Apple sign-in needs APPLE_SERVICES_ID, APPLE_TEAM_ID, APPLE_KEY_ID and APPLE_PRIVATE_KEY together");
+  if (appleParts === 4 && (!/^[A-Z0-9]{10}$/.test(apple.teamId) || !/^[A-Z0-9]{10}$/.test(apple.keyId) || !apple.privateKey.includes("PRIVATE KEY"))) throw new Error("Apple sign-in settings are malformed");
+
   return {
     environment,
     port,
@@ -87,5 +108,7 @@ export function loadAuthConfig(env: Env = process.env): AuthServiceConfig {
     audience: env.AUTH_AUDIENCE?.trim() || "verba-gateway",
     nativeOrigins,
     email: { mode, mailToken, mailboxId, hourlyCap },
+    google: googleIds.length ? { clientIds: googleIds, clientSecret: googleSecret } : null,
+    apple: appleParts === 4 ? apple : null,
   };
 }

@@ -4,6 +4,7 @@ import { Pool } from "pg";
 import type { LogFn } from "./auth.ts";
 import { loadAuthConfig } from "./config.ts";
 import { createCaptureMailer, createOllaStackMailer, withHourlyCap, type Mailer } from "./email.ts";
+import { APPLE_SECRET_DAYS, appleClientSecret } from "./identityProviders.ts";
 import { createPgSecurityStore } from "./security.ts";
 import { createAuthApp } from "./server.ts";
 
@@ -39,11 +40,29 @@ pool.on("error", (error) => jsonLog("warn", "database connection error", { error
 const capture = config.email.mode === "capture" ? createCaptureMailer() : null;
 const mailer: Mailer = withHourlyCap(capture ?? createOllaStackMailer(config.email.mailToken, config.email.mailboxId), config.email.hourlyCap);
 const security = createPgSecurityStore(pool);
+// Apple's client secret is made from the .p8 key at start-up and lasts APPLE_SECRET_DAYS; the service restarts
+// (and makes a new one) well before it expires.
+let appleSecret: string | null = null;
+if (config.apple) {
+  try {
+    appleSecret = await appleClientSecret(config.apple);
+  } catch (error) {
+    jsonLog("error", "Apple sign-in key unusable; Apple sign-in is off", { error: error instanceof Error ? error.name : "unknown" });
+  }
+}
+const RESTART_AFTER_MS = (APPLE_SECRET_DAYS - 10) * 86_400_000;
+setInterval(() => {
+  if (appleSecret && process.uptime() * 1000 > RESTART_AFTER_MS) {
+    jsonLog("info", "restarting to renew the Apple client secret");
+    process.exit(0); // compose restarts the container
+  }
+}, 3_600_000).unref();
 const app = createAuthApp(config, {
   database: pool,
   mailer,
   log: jsonLog,
   security,
+  appleSecret,
   ready: async () => (await pool.query("SELECT 1")).rowCount === 1,
 });
 

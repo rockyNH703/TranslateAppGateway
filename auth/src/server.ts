@@ -41,6 +41,44 @@ function withoutHeader(res: ServerResponse, name: string): void {
   }) as typeof res.writeHead;
 }
 
+/**
+ * Native apps keep no cookie jar for us: the two cookies of two-step sign-in travel as headers instead.
+ * two_factor = the 10-minute "password ok, code pending" state; trust_device = "skip the code on this device".
+ */
+const NATIVE_COOKIES = [
+  { cookie: "__Secure-better-auth.two_factor", responseHeader: "set-two-factor-token", requestHeader: "x-two-factor-token" },
+  { cookie: "__Secure-better-auth.trust_device", responseHeader: "set-trust-device-token", requestHeader: "x-trust-device-token" },
+];
+const COOKIE_VALUE = /^[A-Za-z0-9%._~!*'()+/=-]{1,512}$/;
+
+function bridgeNativeCookies(req: IncomingMessage, res: ServerResponse, publicOrigin: string): void {
+  const extra: string[] = [];
+  for (const c of NATIVE_COOKIES) {
+    const value = req.headers[c.requestHeader];
+    if (typeof value === "string" && COOKIE_VALUE.test(value)) extra.push(`${c.cookie}=${value}`);
+  }
+  if (extra.length) {
+    req.headers.cookie = [req.headers.cookie, ...extra].filter(Boolean).join("; ");
+    // Better Auth checks the Origin of any request that carries cookies (a CSRF guard for browsers). This request is
+    // not from a browser: it has no Origin and no Sec-Fetch-* headers, which every browser sends on a cross-site POST.
+    // So it is marked as coming from Verba itself, or from the desktop app origin it already named.
+    if (!req.headers.origin) req.headers.origin = publicOrigin;
+  }
+  const setHeader = res.setHeader.bind(res);
+  res.setHeader = ((key: string, value: number | string | readonly string[]) => {
+    if (key.toLowerCase() === "set-cookie") {
+      for (const line of ([] as string[]).concat(value as string | string[])) {
+        for (const c of NATIVE_COOKIES) {
+          if (!line.startsWith(`${c.cookie}=`)) continue;
+          const v = line.slice(c.cookie.length + 1).split(";")[0];
+          setHeader(c.responseHeader, /max-age=0/i.test(line) ? "" : v);
+        }
+      }
+    }
+    return setHeader(key, value);
+  }) as typeof res.setHeader;
+}
+
 function json(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
   res.end(JSON.stringify(body));
@@ -82,13 +120,20 @@ export function createAuthApp(config: AuthServiceConfig, deps: AuthDeps & { read
       res.setHeader("Access-Control-Allow-Origin", origin);
       res.setHeader("Vary", "Origin");
       if (req.method === "OPTIONS") {
-        res.writeHead(204, { "Access-Control-Allow-Methods": "GET, POST", "Access-Control-Allow-Headers": "authorization, content-type", "Access-Control-Max-Age": "600" });
+        res.writeHead(204, {
+          "Access-Control-Allow-Methods": "GET, POST",
+          "Access-Control-Allow-Headers": `authorization, content-type, ${NATIVE_COOKIES.map((c) => c.requestHeader).join(", ")}`,
+          "Access-Control-Max-Age": "600",
+        });
         return res.end();
       }
+      res.setHeader("Access-Control-Expose-Headers", ["set-auth-token", ...NATIVE_COOKIES.map((c) => c.responseHeader)].join(", "));
     }
-    // The bearer copy of the session token (set-auth-token) goes to native apps only: a browser page (it sends an
-    // Origin or Sec-Fetch-* headers) keeps the token in its HttpOnly cookie, out of reach of page script.
-    if (!nativeApp && (origin || req.headers["sec-fetch-site"] || req.headers["sec-fetch-mode"])) withoutHeader(res, "set-auth-token");
+    // The bearer copy of the session token (set-auth-token) and the 2FA cookies' header copies go to native apps
+    // only: a browser page (it sends an Origin or Sec-Fetch-* headers) keeps them in HttpOnly cookies.
+    const browser = !nativeApp && Boolean(origin || req.headers["sec-fetch-site"] || req.headers["sec-fetch-mode"]);
+    if (browser) withoutHeader(res, "set-auth-token");
+    else bridgeNativeCookies(req, res, config.publicOrigin);
     void Promise.resolve(handle(req, res)).catch((error: unknown) => {
       deps.log("error", "auth handler failed", { error: error instanceof Error ? error.name : "unknown" });
       if (!res.headersSent) json(res, 500, { error: { code: "internal", message: "Something went wrong. Try again." } });

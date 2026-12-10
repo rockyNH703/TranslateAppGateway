@@ -15,3 +15,6 @@ git_setup.txt
 *.p12
 *.pfx
 secrets/
+*.p8
+google_oauth.txt
+apple_signin/

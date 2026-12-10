@@ -32,7 +32,8 @@ if (!config.databaseUrl) {
   process.exit(1);
 }
 // Role auth_rw: search_path auth (set on the role and here), at most 5 connections (the role's limit).
-const pool = new Pool({ connectionString: config.databaseUrl, max: 4, options: "-c search_path=auth", connectionTimeoutMillis: 5_000, idleTimeoutMillis: 30_000 });
+// statement_timeout: no slow query (audit write, throttle) may hold one of the 4 connections for long.
+const pool = new Pool({ connectionString: config.databaseUrl, max: 4, options: "-c search_path=auth -c statement_timeout=5000", connectionTimeoutMillis: 5_000, idleTimeoutMillis: 30_000 });
 pool.on("error", (error) => jsonLog("warn", "database connection error", { error: error.name }));
 
 const capture = config.email.mode === "capture" ? createCaptureMailer() : null;

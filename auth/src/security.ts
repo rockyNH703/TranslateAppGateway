@@ -7,10 +7,15 @@
  * - purge: unverified accounts after 24 h, expired sessions and verification rows, old events and throttle rows.
  * Plus the password policy shared by sign-up, reset and change.
  */
-import { createHash } from "node:crypto";
+import { createHmac } from "node:crypto";
 import type { Pool } from "pg";
 
+/** Per email and client network (/24 or /48): a guesser's budget, without letting one network lock the owner out. */
 export const THROTTLE_MAX_FAILURES = 5;
+/** Per email over all networks: stops a distributed guesser; reaching it is a deliberate attack on that account. */
+export const THROTTLE_MAX_PER_EMAIL = 30;
+/** Per signed-in account, for the password re-checks of change-password and delete-user. */
+export const THROTTLE_MAX_REAUTH = 5;
 export const THROTTLE_WINDOW_MS = 15 * 60_000;
 export const EVENT_RETENTION_DAYS = 90;
 export const UNVERIFIED_TTL_HOURS = 24;
@@ -35,9 +40,8 @@ export interface AuthEvent {
 }
 
 export interface SecurityStore {
-  /** Failures for this key inside the current window, and when that window started. */
-  throttleState(key: string): Promise<{ failures: number; windowStart: number } | null>;
-  recordFailure(key: string, now?: number): Promise<void>;
+  /** Atomically counts one attempt for this key; returns the attempts in the current window and its start. */
+  reserveAttempt(key: string, now?: number): Promise<{ count: number; windowStart: number }>;
   clearFailures(key: string): Promise<void>;
   recordEvent(event: AuthEvent): Promise<void>;
   /** Removes a deleted account's events (its deletion is recorded without the id). */
@@ -45,7 +49,9 @@ export interface SecurityStore {
   purge(): Promise<Record<string, number>>;
 }
 
-export const throttleKey = (email: string): string => createHash("sha256").update(email.trim().toLowerCase()).digest("hex");
+/** HMAC (server secret) of the parts: a stolen table cannot be checked against a list of emails. */
+export const throttleKey = (secret: string, ...parts: string[]): string =>
+  createHmac("sha256", secret).update(parts.map((p) => p.trim().toLowerCase()).join("\n")).digest("hex");
 
 /** 203.0.113.7 -> 203.0.113.0/24; 2001:db8:1:2::5 -> 2001:db8:1::/48; anything else -> null. */
 export function ipPrefix(ip: string | null | undefined): string | null {
@@ -65,19 +71,18 @@ const shortAgent = (ua: string | null | undefined): string | null => (ua ? ua.sl
 
 export function createPgSecurityStore(pool: Pool): SecurityStore {
   return {
-    async throttleState(key) {
-      const { rows } = await pool.query<{ failures: number; window_start: Date }>("SELECT failures, window_start FROM auth.login_throttle WHERE key = $1", [key]);
-      return rows[0] ? { failures: rows[0].failures, windowStart: rows[0].window_start.getTime() } : null;
-    },
-    async recordFailure(key, now = Date.now()) {
-      // A window older than THROTTLE_WINDOW_MS starts over at 1; otherwise one more failure.
-      await pool.query(
+    async reserveAttempt(key, now = Date.now()) {
+      // One statement: count this attempt and read the count back, so a burst of parallel attempts cannot all pass
+      // the check before any is counted. A window older than THROTTLE_WINDOW_MS starts over at 1.
+      const { rows } = await pool.query<{ failures: number; window_start: Date }>(
         `INSERT INTO auth.login_throttle (key, window_start, failures) VALUES ($1, to_timestamp($2 / 1000.0), 1)
          ON CONFLICT (key) DO UPDATE SET
            failures = CASE WHEN auth.login_throttle.window_start < to_timestamp($2 / 1000.0) - make_interval(secs => $3 / 1000.0) THEN 1 ELSE auth.login_throttle.failures + 1 END,
-           window_start = CASE WHEN auth.login_throttle.window_start < to_timestamp($2 / 1000.0) - make_interval(secs => $3 / 1000.0) THEN to_timestamp($2 / 1000.0) ELSE auth.login_throttle.window_start END`,
+           window_start = CASE WHEN auth.login_throttle.window_start < to_timestamp($2 / 1000.0) - make_interval(secs => $3 / 1000.0) THEN to_timestamp($2 / 1000.0) ELSE auth.login_throttle.window_start END
+         RETURNING failures, window_start`,
         [key, now, THROTTLE_WINDOW_MS],
       );
+      return { count: rows[0].failures, windowStart: rows[0].window_start.getTime() };
     },
     async clearFailures(key) {
       await pool.query("DELETE FROM auth.login_throttle WHERE key = $1", [key]);
@@ -89,7 +94,14 @@ export function createPgSecurityStore(pool: Pool): SecurityStore {
       await pool.query("DELETE FROM auth.auth_events WHERE user_id = $1", [userId]);
     },
     async purge() {
-      const count = async (sql: string) => (await pool.query(sql)).rowCount ?? 0;
+      // Each step on its own: one failing step does not stop the others (-1 = that step failed).
+      const count = async (sql: string) => {
+        try {
+          return (await pool.query(sql)).rowCount ?? 0;
+        } catch {
+          return -1;
+        }
+      };
       return {
         unverifiedUsers: await count(`DELETE FROM auth."user" WHERE "emailVerified" = false AND "createdAt" < now() - interval '${UNVERIFIED_TTL_HOURS} hours'`),
         expiredSessions: await count(`DELETE FROM auth."session" WHERE "expiresAt" < now()`),
@@ -107,12 +119,11 @@ export function createMemorySecurityStore(): SecurityStore & { events: (AuthEven
   const events: (AuthEvent & { ipPrefix: string | null })[] = [];
   return {
     events,
-    async throttleState(key) {
-      return throttle.get(key) ?? null;
-    },
-    async recordFailure(key, now = Date.now()) {
+    async reserveAttempt(key, now = Date.now()) {
       const s = throttle.get(key);
-      throttle.set(key, !s || s.windowStart < now - THROTTLE_WINDOW_MS ? { failures: 1, windowStart: now } : { ...s, failures: s.failures + 1 });
+      const next = !s || s.windowStart < now - THROTTLE_WINDOW_MS ? { failures: 1, windowStart: now } : { ...s, failures: s.failures + 1 };
+      throttle.set(key, next);
+      return { count: next.failures, windowStart: next.windowStart };
     },
     async clearFailures(key) {
       throttle.delete(key);

@@ -118,7 +118,7 @@ export function createAuth(config: AuthServiceConfig, deps: AuthDeps) {
       // Native apps: Authorization: Bearer <signed session token> instead of the cookie (server.ts keeps the
       // set-auth-token copy away from browser pages).
       bearer({ requireSignature: true }),
-      accountSecurity(security, deps.log, notifyPasswordChanged),
+      accountSecurity({ store: security, log: deps.log, publicOrigin: config.publicOrigin, notifyPasswordChanged }),
       jwt({
         jwks: { keyPairConfig: { alg: "EdDSA", crv: "Ed25519" } },
         jwt: {

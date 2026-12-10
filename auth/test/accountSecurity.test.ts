@@ -129,6 +129,30 @@ describe("per-address sign-in throttle", () => {
     expect((await signIn("nobody-here@example.test", "wrong password!!")).status).toBe(429);
   });
 
+  it("counts a parallel burst atomically: from one network at most 5 guesses get checked", async () => {
+    const email = "burst-one@example.test";
+    await verifiedUser(email);
+    const statuses = await Promise.all(Array.from({ length: 20 }, (_, i) => signIn(email, "wrong password!!", { from: `192.0.2.${i + 1}` }).then((r) => r.status)));
+    expect(statuses.filter((s) => s === 401).length).toBeLessThanOrEqual(5);
+    expect(statuses.filter((s) => s === 429).length).toBeGreaterThanOrEqual(15);
+  });
+
+  it("caps a distributed burst on one email at 30 checked guesses", async () => {
+    const email = "burst-many@example.test";
+    await verifiedUser(email);
+    const statuses = await Promise.all(Array.from({ length: 45 }, (_, i) => signIn(email, "wrong password!!", { from: `10.${i}.0.1` }).then((r) => r.status)));
+    expect(statuses.filter((s) => s === 401).length).toBeLessThanOrEqual(30);
+    expect(statuses).toContain(429);
+  });
+
+  it("does not let one network lock the owner out", async () => {
+    const email = "owner@example.test";
+    await verifiedUser(email);
+    for (let i = 0; i < 6; i++) await signIn(email, "wrong password!!", { from: "203.0.114.9" });
+    expect((await signIn(email, PASSWORD, { from: "203.0.114.10" })).status).toBe(429); // the attacker's network
+    expect((await signIn(email, PASSWORD, { from: "192.0.2.200" })).status).toBe(200); // the owner elsewhere
+  });
+
   it("clears the count after a successful sign-in", async () => {
     const email = "clears@example.test";
     await verifiedUser(email);
@@ -155,6 +179,35 @@ describe("password change", () => {
     await settle();
     expect(lastMail(email)?.subject).toBe("Your Verba password was changed");
     expect(security.events.some((e) => e.type === "password_changed")).toBe(true);
+  });
+
+  it("throttles password re-checks per account (change-password, delete-user)", async () => {
+    const cookie = await verifiedUser("reauth@example.test");
+    const statuses: number[] = [];
+    for (let i = 0; i < 6; i++) statuses.push((await post("/v1/auth/change-password", { currentPassword: `wrong password ${i}!!`, newPassword: NEW_PASSWORD }, { cookie, from: `10.200.${i}.1` })).status);
+    expect(statuses.slice(0, 5)).toEqual([400, 400, 400, 400, 400]);
+    expect(statuses[5]).toBe(429);
+    expect((await post("/v1/auth/delete-user", { password: PASSWORD }, { cookie })).status).toBe(429);
+  });
+
+  it("works the same for a native (bearer) client: forced sign-out of others, notice email, audit event, policy", async () => {
+    const email = "bearer-change@example.test";
+    const web = await verifiedUser(email, "Bearer Person");
+    const bearer = (await nativeCall("POST", "/v1/auth/sign-in/email", { email, password: PASSWORD })).headers["set-auth-token"] as string;
+    const weak = await nativeCall("POST", "/v1/auth/change-password", { currentPassword: PASSWORD, newPassword: "bearer-person-99" }, bearer);
+    expect(JSON.parse(weak.text).code).toBe("PASSWORD_CONTAINS_EMAIL");
+    const before = security.events.length;
+    const changed = await nativeCall("POST", "/v1/auth/change-password", { currentPassword: PASSWORD, newPassword: NEW_PASSWORD, revokeOtherSessions: false }, bearer);
+    expect(changed.status).toBe(200);
+    await settle();
+    expect((await call("/v1/auth/token", { cookie: web })).status).toBe(401);
+    expect(lastMail(email)?.subject).toBe("Your Verba password was changed");
+    expect(security.events.slice(before).some((e) => e.type === "password_changed")).toBe(true);
+    const fresh = (changed.headers["set-auth-token"] as string) ?? bearer;
+    const out = await nativeCall("POST", "/v1/auth/sign-out", {}, fresh);
+    expect(out.status).toBe(200);
+    await settle();
+    expect(security.events.slice(before).some((e) => e.type === "sign_out")).toBe(true);
   });
 
   it("refuses a common new password", async () => {
@@ -259,6 +312,18 @@ describe("native apps (bearer)", () => {
     expect(res.status).toBe(200);
     expect(res.headers.get("set-auth-token")).toBeTruthy();
     expect(res.headers.get("access-control-allow-origin")).toBe("tauri://localhost");
+  });
+});
+
+describe("email links", () => {
+  it("only lead back to Verba's web app (relative or same origin), never to another site or an app origin", async () => {
+    const email = "links@example.test";
+    for (const target of ["https://evil.example/x", "//evil.example/x", "http://tauri.localhost/x", "tauri://localhost/x"]) {
+      expect((await post("/v1/auth/request-password-reset", { email, redirectTo: target })).status).toBe(403);
+      expect((await post("/v1/auth/send-verification-email", { email, callbackURL: target })).status).toBe(403);
+    }
+    expect((await post("/v1/auth/request-password-reset", { email, redirectTo: "/reset-password" })).status).toBe(200);
+    expect((await post("/v1/auth/request-password-reset", { email, redirectTo: `${origin}/reset-password` })).status).toBe(200);
   });
 });
 

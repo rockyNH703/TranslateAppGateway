@@ -28,12 +28,12 @@ Rules for every client:
 | Sign up | `POST /sign-up/email {name,email,password,callbackURL}` | Same 200 for new and existing addresses (no enumeration); verification email sent |
 | Verify email | `GET /verify-email?token=…` (the emailed link, opened in a browser) | Signs that browser in; native apps then sign in with the password |
 | Resend verification | `POST /send-verification-email {email,callbackURL}` | 3 per 10 min per client address |
-| Sign in | `POST /sign-in/email {email,password}` | `403 EMAIL_NOT_VERIFIED`; `401` wrong credentials; `429 TOO_MANY_ATTEMPTS` + `Retry-After` after 5 failures for that email in 15 min (any client address, whether or not the account exists) |
+| Sign in | `POST /sign-in/email {email,password}` | `403 EMAIL_NOT_VERIFIED`; `401` wrong credentials; `429 TOO_MANY_ATTEMPTS` + `Retry-After` after 5 attempts for that email from one network (/24 or /48) or 30 from all networks in 15 min, counted atomically before the password check; the same for addresses with no account; a success clears it |
 | Session | `GET /get-session` | `{user, session}` without the session token or IP |
 | Gateway token | `GET /token` | `{token}`: EdDSA JWT, 5 min, claims `sub sid iss aud iat exp` only |
 | Sign out | `POST /sign-out` | |
 | Forgot / reset password | `POST /request-password-reset {email,redirectTo}` → emailed link → `POST /reset-password {newPassword,token}` | Same answer for unknown addresses; link valid 1 h, once; all sessions end; notice email |
-| Change password | `POST /change-password {currentPassword,newPassword}` | Every other device is always signed out; notice email |
+| Change password | `POST /change-password {currentPassword,newPassword}` | Every other device is always signed out; notice email; 5 password re-checks per account per 15 min (also for delete-user) |
 | Devices | `GET /devices` → `{devices:[{id,current,createdAt,lastActiveAt,expiresAt,userAgent}]}` | No tokens in the answer |
 | Sign out one device | `POST /devices/revoke {id}` | Own devices only (`404 DEVICE_NOT_FOUND` otherwise) |
 | Sign out other devices / everywhere | `POST /revoke-other-sessions`, `POST /revoke-sessions` | |
@@ -47,10 +47,15 @@ common-password list (`PASSWORD_TOO_COMMON`), not containing the email's name pa
 
 - Per client address (auth service): sign-up 5 / 10 min, sign-in 10 / min, resend and reset requests 3 / 10 min,
   reset 10 / 10 min, delete 5 / 10 min, change-password 10 / 10 min, token 60 / min; edge 60 / min (burst 30) on all of
-  `/v1/auth/`. Per email: 5 failed sign-ins / 15 min. Global: 200 account emails / hour. No captcha (owner decision).
+  `/v1/auth/`. Per email: 5 sign-in attempts per network and 30 over all networks / 15 min (one network cannot lock the owner out; a distributed attack on one account pauses its sign-in, an accepted trade-off without a captcha). Per account: 5 password re-checks / 15 min. Email links may only lead to Verba's web origin or a relative path. Global: 200 account emails / hour. No captcha (owner decision).
 - Audit trail `auth.auth_events`: sign-up, sign-in, failed and throttled sign-in, sign-out, email verified, password
   changed / reset, sessions revoked, account deleted; address as /24 or /48, user agent ≤ 200 characters; 90 days;
   removed with the account.
+- Failure and throttle events are written at most 30 per minute (a flood shows in the edge log instead); every auth
+  database statement times out after 5 s.
+- Known limits: a browser without Fetch Metadata (e.g. Safari < 16.4) sends neither Origin nor `Sec-Fetch-*` on a
+  same-origin GET, so it could receive the signed bearer copy; the purge measures 24 h from sign-up, not from the last
+  verification email.
 - Hourly purge: unverified accounts after 24 h, expired sessions and verification rows, old events and throttle rows.
 
 ## 4. Comparison with OllaSuper's auth (its audit of 9 Dec 2026, commit 2163cae) and what was decided
@@ -60,7 +65,7 @@ common-password list (`PASSWORD_TOO_COMMON`), not containing the email's name pa
 | Framework / token | Convex Auth; RS256 60-min JWT also in `localStorage`; rotating refresh token | Better Auth; EdDSA 5-min JWT in memory; HttpOnly session cookie | **kept Verba's**: shorter token, nothing readable by page script; CSP `script-src 'self'` (OllaSuper F-03 does not apply) |
 | Revocation | session row checked on every call | gateway checks the session view (≤ 30 s); speech sockets closed 4401 | **kept** |
 | Enumeration | uniform answers | Better Auth uniform sign-up and reset answers | **kept**; the new per-email throttle answers the same for unknown addresses |
-| Brute force | 5 failures / h per account | per client address only | **added** per-email throttle (5 / 15 min) |
+| Brute force | 5 failures / h per account | per client address only | **added** atomic per-email throttle (5 per network, 30 overall / 15 min) and per-account re-check limit |
 | Password policy | 8–128, composition rules, 113-word list, no email/name | 10–128 | **added** common-password list and email/name check (length stays the main rule, per NIST 800-63B; no composition rules) |
 | Edge / global limits | missing (its F-02) | edge + per-route limits, global email cap | **kept** |
 | Captcha | none | removed by the owner | none (owner decision) |

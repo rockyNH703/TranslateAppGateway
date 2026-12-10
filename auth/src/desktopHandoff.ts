@@ -27,13 +27,30 @@ const anyObject = z.record(z.string(), z.unknown());
 const invalidRequest = () => new APIError("BAD_REQUEST", { code: "INVALID_REQUEST", message: "This sign-in link isn't valid. Start again from the Verba app." });
 const invalidCode = () => new APIError("BAD_REQUEST", { code: "INVALID_CODE", message: "This sign-in has expired. Start again from the Verba app." });
 
+const sha256 = (value: string) => createHash("sha256").update(value).digest("base64url");
+// Only a hash of the code is stored: a database read gives no usable code.
+const identifierOf = (code: string) => `${IDENTIFIER_PREFIX}${sha256(code)}`;
+
 function sameDigest(verifier: string, challenge: unknown): boolean {
-  const actual = Buffer.from(createHash("sha256").update(verifier).digest("base64url"));
+  const actual = Buffer.from(sha256(verifier));
   const expected = Buffer.from(typeof challenge === "string" ? challenge : "");
   return expected.length === actual.length && timingSafeEqual(expected, actual);
 }
 
-export function desktopHandoff({ store, log }: { store: SecurityStore; log: LogFn }): BetterAuthPlugin {
+/**
+ * The exchange sets a session cookie, so another site's page must not be able to drive it (login CSRF: signing the
+ * victim's browser into the attacker's account). Better Auth checks the Origin of cookie-carrying requests only, and
+ * this one carries none: a browser request must come from Verba's own origins; a request without Origin may not be a
+ * cross-site browser request (Fetch Metadata). Native apps send no browser headers.
+ */
+function refuseForeignPage(headers: Headers | undefined, trustedOrigins: readonly string[]): void {
+  const origin = headers?.get("origin");
+  const site = headers?.get("sec-fetch-site");
+  const foreign = origin ? !trustedOrigins.includes(origin) : site === "cross-site" || site === "same-site";
+  if (foreign) throw new APIError("FORBIDDEN", { code: "INVALID_ORIGIN", message: "Invalid origin." });
+}
+
+export function desktopHandoff({ store, log, trustedOrigins }: { store: SecurityStore; log: LogFn; trustedOrigins: readonly string[] }): BetterAuthPlugin {
   return {
     id: "verba-desktop-handoff",
     endpoints: {
@@ -42,32 +59,37 @@ export function desktopHandoff({ store, log }: { store: SecurityStore; log: LogF
         const portOk = typeof port === "number" && Number.isInteger(port) && port >= 1024 && port <= 65535;
         if (typeof challenge !== "string" || !CHALLENGE.test(challenge) || typeof state !== "string" || !STATE.test(state) || !portOk) throw invalidRequest();
         const code = generateRandomString(43);
+        const { user, session } = ctx.context.session;
         await ctx.context.internalAdapter.createVerificationValue({
-          identifier: `${IDENTIFIER_PREFIX}${code}`,
-          value: JSON.stringify({ userId: ctx.context.session.user.id, challenge }),
+          identifier: identifierOf(code),
+          value: JSON.stringify({ userId: user.id, sessionId: session.id, challenge }),
           expiresAt: new Date(Date.now() + CODE_TTL_MS),
         });
         // Only the app's own loopback listener: never another host or a caller-chosen path.
         return ctx.json({ redirect: `http://127.0.0.1:${port}/callback?code=${code}&state=${state}` });
       }),
       desktopExchange: createAuthEndpoint("/desktop/exchange", { method: "POST", body: anyObject }, async (ctx) => {
+        const h = ctx.request?.headers ?? ctx.headers;
+        refuseForeignPage(h, trustedOrigins);
         const { code, verifier } = ctx.body;
         if (typeof code !== "string" || !CODE.test(code) || typeof verifier !== "string" || !VERIFIER.test(verifier)) throw invalidCode();
         // Atomic single use: concurrent or later attempts get null; expired rows are deleted and give null too.
-        const row = await ctx.context.internalAdapter.consumeVerificationValue(`${IDENTIFIER_PREFIX}${code}`);
-        let grant: { userId?: unknown; challenge?: unknown } = {};
+        const row = await ctx.context.internalAdapter.consumeVerificationValue(identifierOf(code));
+        let grant: { userId?: unknown; sessionId?: unknown; challenge?: unknown } = {};
         try {
           grant = JSON.parse(row?.value ?? "{}");
         } catch {
           /* a malformed row is an invalid code */
         }
         if (typeof grant.userId !== "string" || !sameDigest(verifier, grant.challenge)) throw invalidCode();
-        const user = await ctx.context.internalAdapter.findUserById(grant.userId);
-        if (!user) throw invalidCode(); // the account was deleted in between
+        // The web session that approved the hand-off must still be signed in (not signed out, revoked or expired since).
+        const now = Date.now();
+        const approving = (await ctx.context.internalAdapter.listSessions(grant.userId)).find((s) => s.id === grant.sessionId && new Date(s.expiresAt).getTime() > now);
+        const user = approving ? await ctx.context.internalAdapter.findUserById(grant.userId) : null;
+        if (!user || !user.emailVerified) throw invalidCode();
         const session = await ctx.context.internalAdapter.createSession(user.id);
         if (!session) throw new APIError("INTERNAL_SERVER_ERROR", { code: "SESSION_NOT_CREATED", message: "Something went wrong. Try again." });
         await setSessionCookie(ctx, { session, user }); // the bearer plugin turns it into set-auth-token
-        const h = ctx.request?.headers ?? ctx.headers;
         void store
           .recordEvent({ type: "desktop_handoff", userId: user.id, ip: h?.get("x-forwarded-for") ?? null, userAgent: h?.get("user-agent") ?? null })
           .catch((error: unknown) => log("warn", "auth event not recorded", { type: "desktop_handoff", error: (error as Error).name }));

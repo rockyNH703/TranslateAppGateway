@@ -205,6 +205,42 @@ describe("desktop sign-in through the browser (one-time code + PKCE)", () => {
     }
   });
 
+  it("refuses an exchange driven by another site's page (login CSRF)", async () => {
+    const h = await handoff(await verifiedUser("desk-csrf@example.test"));
+    const form = await fetch(`${origin}/v1/auth/desktop/exchange`, {
+      method: "POST",
+      headers: { Origin: "https://evil.example", "Sec-Fetch-Site": "cross-site", "Content-Type": "application/x-www-form-urlencoded", "X-Forwarded-For": "203.0.113.9" },
+      body: new URLSearchParams({ code: h.code, verifier: h.verifier }).toString(),
+      redirect: "manual",
+    });
+    expect([403, 415]).toContain(form.status); // Better Auth accepts JSON bodies only; the origin gate is the second wall
+    expect(form.headers.getSetCookie()).toEqual([]);
+    const json = await fetch(`${origin}/v1/auth/desktop/exchange`, {
+      method: "POST",
+      headers: { Origin: "https://evil.example", "Content-Type": "application/json", "X-Forwarded-For": "203.0.113.11" },
+      body: JSON.stringify({ code: h.code, verifier: h.verifier }),
+    });
+    expect(json.status).toBe(403);
+    expect(json.headers.getSetCookie()).toEqual([]);
+    const noOrigin = await fetch(`${origin}/v1/auth/desktop/exchange`, {
+      method: "POST",
+      headers: { "Sec-Fetch-Site": "cross-site", "Content-Type": "application/json", "X-Forwarded-For": "203.0.113.10" },
+      body: JSON.stringify({ code: h.code, verifier: h.verifier }),
+    });
+    expect(noOrigin.status).toBe(403);
+    // The code was not spent by the refused attempts: the app still gets its session.
+    expect((await desktop("POST", "/v1/auth/desktop/exchange", { code: h.code, verifier: h.verifier })).status).toBe(200);
+  });
+
+  it("refuses a code whose web session ended before the exchange", async () => {
+    const cookie = await verifiedUser("desk-ended@example.test");
+    const h = await handoff(cookie);
+    expect((await post("/v1/auth/sign-out", {}, { cookie })).status).toBe(200);
+    const late = await desktop("POST", "/v1/auth/desktop/exchange", { code: h.code, verifier: h.verifier });
+    expect(late.status).toBe(400);
+    expect(late.json.code).toBe("INVALID_CODE");
+  });
+
   it("ends the app's session when the user signs out everywhere on the web", async () => {
     const cookie = await verifiedUser("desk-revoke@example.test");
     const h = await handoff(cookie);

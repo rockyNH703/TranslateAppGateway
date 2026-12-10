@@ -2,6 +2,7 @@ import { betterAuth, type BetterAuthOptions } from "better-auth";
 import { jwt } from "better-auth/plugins/jwt";
 import type { AuthServiceConfig } from "./config.ts";
 import type { Mailer } from "./email.ts";
+import { type AuthEmailKind, renderAuthEmail } from "./emailTemplates.ts";
 
 export type LogFn = (level: "info" | "warn" | "error", message: string, fields?: Record<string, unknown>) => void;
 
@@ -31,8 +32,8 @@ const RATE_RULES = {
 };
 
 /** Sends an account email without making the response wait (timing would reveal whether an address exists). */
-function sendLater(deps: AuthDeps, kind: string, to: string, subject: string, text: string): void {
-  void deps.mailer.send({ to, subject, text }).catch((error: unknown) => {
+function sendLater(deps: AuthDeps, origin: string, kind: AuthEmailKind, to: string, url: string): void {
+  void deps.mailer.send({ to, ...renderAuthEmail(kind, url, origin) }).catch((error: unknown) => {
     // Never the address or the link: only which kind of email failed and the provider status.
     deps.log("error", "account email failed", { kind, error: error instanceof Error ? error.message.slice(0, 80) : "unknown" });
   });
@@ -60,7 +61,7 @@ export function createAuth(config: AuthServiceConfig, deps: AuthDeps) {
       revokeSessionsOnPasswordReset: true,
       resetPasswordTokenExpiresIn: 60 * 60,
       sendResetPassword: async ({ user, url }) =>
-        sendLater(deps, "reset", user.email, "Reset your Verba password", `Someone asked to reset the password of your Verba account.\n\nSet a new password: ${url}\n\nThis link works for one hour. If it was not you, ignore this email.`),
+        sendLater(deps, config.publicOrigin, "reset", user.email, url),
     },
     emailVerification: {
       sendOnSignUp: true,
@@ -68,7 +69,7 @@ export function createAuth(config: AuthServiceConfig, deps: AuthDeps) {
       autoSignInAfterVerification: true,
       expiresIn: 60 * 60,
       sendVerificationEmail: async ({ user, url }) =>
-        sendLater(deps, "verify", user.email, "Confirm your Verba account", `Welcome to Verba.\n\nConfirm your email address: ${url}\n\nThis link works for one hour. If you did not create an account, ignore this email.`),
+        sendLater(deps, config.publicOrigin, "verify", user.email, url),
     },
     user: { deleteUser: { enabled: true } },
     session: { expiresIn: 7 * DAY_S, updateAge: DAY_S, cookieCache: { enabled: false } },

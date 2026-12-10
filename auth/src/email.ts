@@ -3,6 +3,8 @@ export interface Email {
   to: string;
   subject: string;
   text: string;
+  /** The branded HTML part (emailTemplates.ts); text stays the fallback for clients that show no HTML. */
+  html?: string;
 }
 
 export interface Mailer {
@@ -20,11 +22,11 @@ const HOUR_MS = 3_600_000;
 export function createOllaStackMailer(token: string, mailboxId: string, fetchImpl: typeof fetch = fetch): Mailer {
   const url = `${OLLASTACK_URL}/api/mailboxes/${encodeURIComponent(mailboxId)}/send`;
   return {
-    async send({ to, subject, text }) {
+    async send({ to, subject, text, html }) {
       const response = await fetchImpl(url, {
         method: "POST",
         headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ to, subject, text }),
+        body: JSON.stringify({ to, subject, text, ...(html ? { html } : {}) }),
         signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
         redirect: "error",
       });

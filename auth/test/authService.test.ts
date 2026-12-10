@@ -267,6 +267,22 @@ describe("OllaStack mailer", () => {
     }
   });
 
+  it("sends the branded HTML part with the plain-text fallback when there is one", async () => {
+    const f = fakeFetch(200, { success: true });
+    await createOllaStackMailer("fmd_secret", "mbx_1", f.impl).send({ ...email, html: "<p>Verba</p>" });
+    expect(JSON.parse(String(f.calls[0].init.body))).toEqual({ to: email.to, subject: email.subject, text: email.text, html: "<p>Verba</p>" });
+  });
+
+  it("mails verification and reset links as branded HTML plus plain text (same link in both)", async () => {
+    const address = "branded@example.test";
+    await verifiedUser(address);
+    const mail = [...mailer.outbox].reverse().find((m) => m.to === address)!;
+    expect(mail.subject).toBe("Confirm your Verba account");
+    const link = mail.text.match(/https?:\/\/\S+/)![0];
+    expect(mail.html).toContain(`href="${link.replaceAll("&", "&amp;")}"`);
+    expect(mail.html).toContain("Confirm email");
+  });
+
   it("caps outgoing account email per hour (abuse and sender-reputation guard)", async () => {
     let now = 0;
     const sent: Email[] = [];

@@ -1,0 +1,75 @@
+# Verba central identity: one account service for web, Windows, macOS, Android and iOS
+
+One account service (`auth/`, Better Auth 1.7.30, Postgres schema `auth`, role `auth_rw`) is the only place accounts,
+passwords and sessions live. Every client signs in against it; the translation gateway trusts only its 5-minute EdDSA
+tokens (JWKS at `/v1/auth/jwks`, `iss` = the public origin, `aud` = `verba-gateway`) and re-checks the login session on
+every request (`gw.active_sessions`, ≤ 30 s), so sign-out, revocation, password change and deletion reach every
+platform. No client keeps its own user store.
+
+## 1. How each platform holds its session
+
+| Platform | Session credential | Where it is kept | Gateway token |
+|---|---|---|---|
+| Web | `__Secure-better-auth.session_token` cookie (HttpOnly, Secure, SameSite=Lax, 7 days sliding) | browser cookie jar, never readable by page script; `get-session` answers without the token; the bearer copy is stripped for browsers | `GET /v1/auth/token` (same origin, cookie) → kept in memory only |
+| Windows / macOS (Tauri) | bearer session token (`token.signature`), from the `set-auth-token` response header of sign-in | OS credential store (Windows Credential Manager / macOS Keychain); never in files or logs | `GET /v1/auth/token` with `Authorization: Bearer <session token>`; origin `tauri://localhost` or `http://tauri.localhost` (CORS allowed, no credentials mode) |
+| Android / iOS | bearer session token, as above (the app sends no Origin and no `Sec-Fetch-*`) | Android Keystore-backed storage / iOS Keychain (expo-secure-store) | same as desktop |
+
+Rules for every client:
+- Ask for a new gateway token when the current one is within 30 s of `exp` or after a gateway `401 token_expired`;
+  never store gateway tokens on disk.
+- A `401` from `/v1/auth/token` (or `close 4401` on the speech socket) means the login session is over (signed out,
+  revoked, password changed elsewhere, deleted): clear all content and show Sign in.
+- Bearer tokens are signed (`requireSignature`); an unsigned or altered token is refused.
+
+## 2. Endpoints (all under `/v1/auth`, JSON)
+
+| Purpose | Endpoint | Notes |
+|---|---|---|
+| Sign up | `POST /sign-up/email {name,email,password,callbackURL}` | Same 200 for new and existing addresses (no enumeration); verification email sent |
+| Verify email | `GET /verify-email?token=…` (the emailed link, opened in a browser) | Signs that browser in; native apps then sign in with the password |
+| Resend verification | `POST /send-verification-email {email,callbackURL}` | 3 per 10 min per client address |
+| Sign in | `POST /sign-in/email {email,password}` | `403 EMAIL_NOT_VERIFIED`; `401` wrong credentials; `429 TOO_MANY_ATTEMPTS` + `Retry-After` after 5 failures for that email in 15 min (any client address, whether or not the account exists) |
+| Session | `GET /get-session` | `{user, session}` without the session token or IP |
+| Gateway token | `GET /token` | `{token}`: EdDSA JWT, 5 min, claims `sub sid iss aud iat exp` only |
+| Sign out | `POST /sign-out` | |
+| Forgot / reset password | `POST /request-password-reset {email,redirectTo}` → emailed link → `POST /reset-password {newPassword,token}` | Same answer for unknown addresses; link valid 1 h, once; all sessions end; notice email |
+| Change password | `POST /change-password {currentPassword,newPassword}` | Every other device is always signed out; notice email |
+| Devices | `GET /devices` → `{devices:[{id,current,createdAt,lastActiveAt,expiresAt,userAgent}]}` | No tokens in the answer |
+| Sign out one device | `POST /devices/revoke {id}` | Own devices only (`404 DEVICE_NOT_FOUND` otherwise) |
+| Sign out other devices / everywhere | `POST /revoke-other-sessions`, `POST /revoke-sessions` | |
+| Delete account | `POST /delete-user {password}` | Password re-check; sessions, credentials and audit rows go with it |
+
+Password policy (sign-up, reset, change): 10–128 characters (`PASSWORD_TOO_SHORT` / `_TOO_LONG`), not on the
+common-password list (`PASSWORD_TOO_COMMON`), not containing the email's name part or the account name
+(`PASSWORD_CONTAINS_EMAIL`). Disabled (token-revealing): `/list-sessions`, `/revoke-session`.
+
+## 3. Abuse controls, retention, audit
+
+- Per client address (auth service): sign-up 5 / 10 min, sign-in 10 / min, resend and reset requests 3 / 10 min,
+  reset 10 / 10 min, delete 5 / 10 min, change-password 10 / 10 min, token 60 / min; edge 60 / min (burst 30) on all of
+  `/v1/auth/`. Per email: 5 failed sign-ins / 15 min. Global: 200 account emails / hour. No captcha (owner decision).
+- Audit trail `auth.auth_events`: sign-up, sign-in, failed and throttled sign-in, sign-out, email verified, password
+  changed / reset, sessions revoked, account deleted; address as /24 or /48, user agent ≤ 200 characters; 90 days;
+  removed with the account.
+- Hourly purge: unverified accounts after 24 h, expired sessions and verification rows, old events and throttle rows.
+
+## 4. Comparison with OllaSuper's auth (its audit of 9 Dec 2026, commit 2163cae) and what was decided
+
+| Area | OllaSuper | Verba before | Verba now (decision) |
+|---|---|---|---|
+| Framework / token | Convex Auth; RS256 60-min JWT also in `localStorage`; rotating refresh token | Better Auth; EdDSA 5-min JWT in memory; HttpOnly session cookie | **kept Verba's**: shorter token, nothing readable by page script; CSP `script-src 'self'` (OllaSuper F-03 does not apply) |
+| Revocation | session row checked on every call | gateway checks the session view (≤ 30 s); speech sockets closed 4401 | **kept** |
+| Enumeration | uniform answers | Better Auth uniform sign-up and reset answers | **kept**; the new per-email throttle answers the same for unknown addresses |
+| Brute force | 5 failures / h per account | per client address only | **added** per-email throttle (5 / 15 min) |
+| Password policy | 8–128, composition rules, 113-word list, no email/name | 10–128 | **added** common-password list and email/name check (length stays the main rule, per NIST 800-63B; no composition rules) |
+| Edge / global limits | missing (its F-02) | edge + per-route limits, global email cap | **kept** |
+| Captcha | none | removed by the owner | none (owner decision) |
+| Devices UI, sign out everywhere | missing (its F-05) | missing | **added** `/devices`, revoke one, others or all |
+| Session list exposing tokens | n/a | Better Auth `/list-sessions` returned every session token; `get-session` echoed the token | **fixed**: routes disabled, token removed from `get-session` |
+| Password change | with revocation | missing | **added** (other devices always signed out) + notice email |
+| Audit trail | 19 event types, /24 or /48, 90 days | none | **added** (10 types, same truncation and retention) |
+| Unverified accounts | purged after 24 h | kept forever | **added** 24 h purge |
+| Native clients | none built (system-browser OAuth planned) | web only | **added** the bearer contract + CORS for the desktop origins; the clients themselves wait for the owner's go-ahead |
+| Email proof | 8-digit codes | links (1 h) | **kept links**: a code adds typing on every platform without a security gain here; a link verifies in a browser on any device |
+| Google / Apple / MFA | Google; no MFA (its F-04) | email + password (owner decision D1) | **not added**: needs the owner's decision (Apple Sign-In becomes mandatory on iOS once Google is offered). MFA (TOTP via Better Auth's `twoFactor`) is the recommended next step |
+| Session cap | 2 per account | none | **not added**: 5 platforms need more; the device list covers the risk |

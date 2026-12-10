@@ -11,6 +11,36 @@ export function loggablePath(url: string | undefined): string {
   return path.replace(/^(\/v1\/auth\/reset-password)\/[^/]+/, "$1/:token").slice(0, 120);
 }
 
+/** Drops one response header however the handler sets it (setHeader or writeHead), and from the expose list. */
+function withoutHeader(res: ServerResponse, name: string): void {
+  const drop = (key: string) => key.toLowerCase() === name;
+  const cleanExpose = (value: unknown) => String(value).split(",").map((v) => v.trim()).filter((v) => v && !drop(v)).join(", ");
+  const setHeader = res.setHeader.bind(res);
+  res.setHeader = ((key: string, value: number | string | readonly string[]) => {
+    if (drop(key)) return res;
+    if (key.toLowerCase() === "access-control-expose-headers") return setHeader(key, cleanExpose(value));
+    return setHeader(key, value);
+  }) as typeof res.setHeader;
+  const writeHead = res.writeHead.bind(res) as (...args: unknown[]) => ServerResponse;
+  res.writeHead = ((status: number, ...rest: unknown[]) => {
+    const last = rest[rest.length - 1];
+    if (last && typeof last === "object" && !Array.isArray(last)) {
+      const headers = { ...(last as Record<string, unknown>) };
+      for (const key of Object.keys(headers)) {
+        if (drop(key)) delete headers[key];
+        else if (key.toLowerCase() === "access-control-expose-headers") headers[key] = cleanExpose(headers[key]);
+      }
+      rest[rest.length - 1] = headers;
+    } else if (Array.isArray(last)) {
+      const flat = last as unknown[];
+      const kept: unknown[] = [];
+      for (let i = 0; i < flat.length; i += 2) if (!drop(String(flat[i]))) kept.push(flat[i], flat[i + 1]);
+      rest[rest.length - 1] = kept;
+    }
+    return writeHead(status, ...rest);
+  }) as typeof res.writeHead;
+}
+
 function json(res: ServerResponse, status: number, body: unknown): void {
   res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" });
   res.end(JSON.stringify(body));
@@ -45,6 +75,20 @@ export function createAuthApp(config: AuthServiceConfig, deps: AuthDeps & { read
       return;
     }
     if (path !== BASE_PATH && !path.startsWith(`${BASE_PATH}/`)) return json(res, 404, { error: { code: "not_found", message: "Not found." } });
+    const origin = typeof req.headers.origin === "string" ? req.headers.origin : "";
+    const nativeApp = config.nativeOrigins.includes(origin);
+    if (nativeApp) {
+      // Verba's desktop apps (webview origins): bearer tokens, no cookies, so no credentials mode.
+      res.setHeader("Access-Control-Allow-Origin", origin);
+      res.setHeader("Vary", "Origin");
+      if (req.method === "OPTIONS") {
+        res.writeHead(204, { "Access-Control-Allow-Methods": "GET, POST", "Access-Control-Allow-Headers": "authorization, content-type", "Access-Control-Max-Age": "600" });
+        return res.end();
+      }
+    }
+    // The bearer copy of the session token (set-auth-token) goes to native apps only: a browser page (it sends an
+    // Origin or Sec-Fetch-* headers) keeps the token in its HttpOnly cookie, out of reach of page script.
+    if (!nativeApp && (origin || req.headers["sec-fetch-site"] || req.headers["sec-fetch-mode"])) withoutHeader(res, "set-auth-token");
     void Promise.resolve(handle(req, res)).catch((error: unknown) => {
       deps.log("error", "auth handler failed", { error: error instanceof Error ? error.name : "unknown" });
       if (!res.headersSent) json(res, 500, { error: { code: "internal", message: "Something went wrong. Try again." } });

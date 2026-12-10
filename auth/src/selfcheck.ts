@@ -6,6 +6,7 @@ import { Pool } from "pg";
 import { loadAuthConfig } from "./config.ts";
 import { createAuth } from "./auth.ts";
 import { createCaptureMailer } from "./email.ts";
+import { createPgSecurityStore } from "./security.ts";
 
 const config = loadAuthConfig();
 const pool = new Pool({ connectionString: config.databaseUrl ?? undefined, max: 1, options: "-c search_path=auth" });
@@ -32,6 +33,9 @@ report("cannot create tables in auth", (await refused("CREATE TABLE auth.selfche
 report("cannot create tables in public", (await refused("CREATE TABLE public.selfcheck_probe (i int)")) === "42501");
 report("cannot read gateway budgets", (await refused("SELECT 1 FROM gw.budget_windows LIMIT 1")) === "42501");
 report("can read its own tables", (await refused('SELECT 1 FROM auth."user" LIMIT 1')) === null);
+report("can use its security tables (migration 003)", (await refused("SELECT 1 FROM auth.login_throttle LIMIT 1")) === null && (await refused("SELECT 1 FROM auth.auth_events LIMIT 1")) === null);
+const purged = await createPgSecurityStore(pool).purge().then((r) => r, () => null);
+report("purge runs as auth_rw", purged !== null, purged ?? {});
 
 const auth = createAuth(config, { database: pool, mailer: createCaptureMailer(), log: () => {} });
 const { toBeCreated, toBeAdded } = await getMigrations(auth.options);

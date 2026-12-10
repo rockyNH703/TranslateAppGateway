@@ -1,5 +1,8 @@
 import { betterAuth, type BetterAuthOptions } from "better-auth";
+import { bearer } from "better-auth/plugins/bearer";
 import { jwt } from "better-auth/plugins/jwt";
+import { accountSecurity } from "./accountSecurity.ts";
+import { createMemorySecurityStore, type SecurityStore } from "./security.ts";
 import type { AuthServiceConfig } from "./config.ts";
 import type { Mailer } from "./email.ts";
 import { type AuthEmailKind, renderAuthEmail } from "./emailTemplates.ts";
@@ -11,6 +14,8 @@ export interface AuthDeps {
   database: BetterAuthOptions["database"];
   mailer: Mailer;
   log: LogFn;
+  /** Throttle, audit events and purge (migration 003); in memory when absent (tests). */
+  security?: SecurityStore;
 }
 
 export const BASE_PATH = "/v1/auth";
@@ -29,6 +34,10 @@ const RATE_RULES = {
   "/reset-password": { window: 600, max: 10 },
   "/delete-user": { window: 600, max: 5 },
   "/token": { window: 60, max: 60 },
+  "/change-password": { window: 600, max: 10 },
+  "/revoke-sessions": { window: 60, max: 10 },
+  "/revoke-other-sessions": { window: 60, max: 10 },
+  "/devices": { window: 60, max: 30 },
 };
 
 /** Sends an account email without making the response wait (timing would reveal whether an address exists). */
@@ -40,13 +49,23 @@ function sendLater(deps: AuthDeps, origin: string, kind: AuthEmailKind, to: stri
 }
 
 export function createAuth(config: AuthServiceConfig, deps: AuthDeps) {
+  const security = deps.security ?? createMemorySecurityStore();
+  const notifyPasswordChanged = (user: { email: string }) =>
+    sendLater(deps, config.publicOrigin, "password-changed", user.email, `${config.publicOrigin}/forgot-password`);
+  const audit = (type: "password_reset" | "account_deleted", userId: string | null, request?: Request) =>
+    void security
+      .recordEvent({ type, userId, ip: request?.headers.get("x-forwarded-for") ?? null, userAgent: request?.headers.get("user-agent") ?? null })
+      .catch(() => deps.log("warn", "auth event not recorded", { type }));
   return betterAuth({
     appName: "Verba",
     baseURL: `${config.publicOrigin}${BASE_PATH}`,
     basePath: BASE_PATH,
     secret: config.secret,
     database: deps.database,
-    trustedOrigins: [config.publicOrigin],
+    // The web origin (cookies) and Verba's desktop app origins (bearer); mobile apps send no Origin.
+    trustedOrigins: [config.publicOrigin, ...config.nativeOrigins],
+    // Token-revealing routes replaced by /devices and /devices/revoke (accountSecurity.ts).
+    disabledPaths: ["/list-sessions", "/revoke-session"],
     telemetry: { enabled: false },
     logger: {
       level: "warn",
@@ -62,6 +81,10 @@ export function createAuth(config: AuthServiceConfig, deps: AuthDeps) {
       resetPasswordTokenExpiresIn: 60 * 60,
       sendResetPassword: async ({ user, url }) =>
         sendLater(deps, config.publicOrigin, "reset", user.email, url),
+      onPasswordReset: async ({ user }, request) => {
+        audit("password_reset", user.id, request);
+        notifyPasswordChanged(user);
+      },
     },
     emailVerification: {
       sendOnSignUp: true,
@@ -71,7 +94,16 @@ export function createAuth(config: AuthServiceConfig, deps: AuthDeps) {
       sendVerificationEmail: async ({ user, url }) =>
         sendLater(deps, config.publicOrigin, "verify", user.email, url),
     },
-    user: { deleteUser: { enabled: true } },
+    user: {
+      deleteUser: {
+        enabled: true,
+        // The account's audit events go with it; the deletion itself is kept without the id.
+        afterDelete: async (user, request) => {
+          await security.forgetUser(user.id).catch(() => deps.log("warn", "auth events of a deleted account not removed"));
+          audit("account_deleted", null, request);
+        },
+      },
+    },
     session: { expiresIn: 7 * DAY_S, updateAge: DAY_S, cookieCache: { enabled: false } },
     rateLimit: { enabled: true, storage: "memory", window: 60, max: 100, customRules: RATE_RULES },
     advanced: {
@@ -83,6 +115,10 @@ export function createAuth(config: AuthServiceConfig, deps: AuthDeps) {
       defaultCookieAttributes: { httpOnly: true, secure: true, sameSite: "lax", path: "/" },
     },
     plugins: [
+      // Native apps: Authorization: Bearer <signed session token> instead of the cookie (server.ts keeps the
+      // set-auth-token copy away from browser pages).
+      bearer({ requireSignature: true }),
+      accountSecurity(security, deps.log, notifyPasswordChanged),
       jwt({
         jwks: { keyPairConfig: { alg: "EdDSA", crv: "Ed25519" } },
         jwt: {

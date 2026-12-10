@@ -4,6 +4,7 @@ import { Pool } from "pg";
 import type { LogFn } from "./auth.ts";
 import { loadAuthConfig } from "./config.ts";
 import { createCaptureMailer, createOllaStackMailer, withHourlyCap, type Mailer } from "./email.ts";
+import { createPgSecurityStore } from "./security.ts";
 import { createAuthApp } from "./server.ts";
 
 /** One JSON line per event on stdout. Callers pass no emails, passwords, tokens or links (see auth.ts, server.ts). */
@@ -36,10 +37,12 @@ pool.on("error", (error) => jsonLog("warn", "database connection error", { error
 
 const capture = config.email.mode === "capture" ? createCaptureMailer() : null;
 const mailer: Mailer = withHourlyCap(capture ?? createOllaStackMailer(config.email.mailToken, config.email.mailboxId), config.email.hourlyCap);
+const security = createPgSecurityStore(pool);
 const app = createAuthApp(config, {
   database: pool,
   mailer,
   log: jsonLog,
+  security,
   ready: async () => (await pool.query("SELECT 1")).rowCount === 1,
 });
 
@@ -58,6 +61,18 @@ try {
 
 app.server.listen(config.port, config.host, () => jsonLog("info", "auth listening", { port: config.port, environment: config.environment, email: config.email.mode }));
 
+// Hourly: unverified accounts after 24 h, expired sessions and verification rows, events past 90 days, old throttle
+// rows. Counts only in the log.
+const PURGE_MS = 60 * 60_000;
+const purge = () =>
+  void security.purge().then(
+    (removed) => jsonLog("info", "auth purge", removed),
+    (error: unknown) => jsonLog("warn", "auth purge failed", { error: error instanceof Error ? error.name : "unknown" }),
+  );
+const purgeTimer = setInterval(purge, PURGE_MS);
+purgeTimer.unref();
+setTimeout(purge, 60_000).unref();
+
 // Staging only (config refuses capture mode in prod): the captured emails, on loopback inside the container, for
 // `docker exec <auth> wget -qO- http://127.0.0.1:3001/outbox`. Never published by compose or the edge.
 const outbox = capture
@@ -71,6 +86,7 @@ const shutdown = (signal: string) => {
   jsonLog("info", "shutting down", { signal });
   const force = setTimeout(() => process.exit(1), 10_000);
   force.unref();
+  clearInterval(purgeTimer);
   outbox?.close();
   app.server.close(() => void pool.end().then(() => process.exit(0)));
 };

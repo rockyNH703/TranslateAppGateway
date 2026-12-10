@@ -7,7 +7,7 @@
  */
 import type { Email } from "./email.ts";
 
-export type AuthEmailKind = "verify" | "reset";
+export type AuthEmailKind = "verify" | "reset" | "password-changed";
 
 interface Copy {
   subject: string;
@@ -37,6 +37,16 @@ const COPY: Record<AuthEmailKind, Copy> = {
     intro: "Someone asked to reset the password of your Verba account. Choose a new one with the button below.",
     button: "Choose a new password",
     note: "This link works once, for one hour. After the change you're signed out everywhere. If it wasn't you, ignore this email: your password stays the same.",
+  },
+  // Security notice after a password change or reset; its button leads to "Forgot password" (no token in it).
+  "password-changed": {
+    subject: "Your Verba password was changed",
+    preheader: "The password of your Verba account was just changed and your other devices were signed out.",
+    eyebrow: "Security notice",
+    heading: "Your password was changed",
+    intro: "The password of your Verba account was just changed, and every other device was signed out.",
+    button: "Reset my password",
+    note: "If this was you, there's nothing to do. If it wasn't, reset your password now and check the security of your email account.",
   },
 };
 

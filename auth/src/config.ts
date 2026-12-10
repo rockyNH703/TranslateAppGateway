@@ -16,6 +16,11 @@ export interface AuthServiceConfig {
   /** Postgres login of role auth_rw (search_path auth); null = in-memory (tests only). */
   databaseUrl: string | null;
   audience: string;
+  /**
+   * Origins of Verba's own native apps (desktop webviews), trusted for CORS and origin checks; they authenticate with
+   * a bearer session token instead of cookies. Mobile apps send no Origin. Web stays cookie-only.
+   */
+  nativeOrigins: string[];
   /** Account emails: OllaStack token (mail.agent send scope) and the sending mailbox; hourlyCap bounds all sends. */
   email: { mode: EmailMode; mailToken: string; mailboxId: string; hourlyCap: number };
 }
@@ -64,6 +69,11 @@ export function loadAuthConfig(env: Env = process.env): AuthServiceConfig {
   const databaseUrl = secret(env, "AUTH_DATABASE_URL");
   if (!databaseUrl && environment !== "dev") throw new Error("AUTH_DATABASE_URL is required outside dev");
 
+  const nativeOrigins = (env.NATIVE_ORIGINS ?? "tauri://localhost,http://tauri.localhost").split(",").map((o) => o.trim()).filter(Boolean);
+  for (const o of nativeOrigins) {
+    // Only app origins: a web origin here would let that site's script read bearer tokens.
+    if (!/^(tauri:\/\/localhost|https?:\/\/tauri\.localhost)$/.test(o)) throw new Error("NATIVE_ORIGINS may only list tauri://localhost and http(s)://tauri.localhost");
+  }
   const port = Number(env.PORT?.trim() || 3000);
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("PORT must be an integer from 0 to 65535");
 
@@ -75,6 +85,7 @@ export function loadAuthConfig(env: Env = process.env): AuthServiceConfig {
     secret: authSecret,
     databaseUrl: databaseUrl || null,
     audience: env.AUTH_AUDIENCE?.trim() || "verba-gateway",
+    nativeOrigins,
     email: { mode, mailToken, mailboxId, hourlyCap },
   };
 }

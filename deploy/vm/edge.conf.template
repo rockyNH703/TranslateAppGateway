@@ -28,10 +28,11 @@ map $host $legacy_page { default 1; __PUBLIC_HOST__ 0; }
 # Verba's desktop shell: its bundled start page (origin http://tauri.localhost or tauri://localhost) probes /healthz before
 # loading the hosted app, and must be able to read the edge's own refusals (413, 429, 502, 504) instead of a bare network
 # error. The Android and iOS shells' bundled error page (origin https://localhost on Android, capacitor://localhost on
-# iOS, served by the app itself) does the same.
+# iOS, served by the app itself) does the same; the iOS origin only for /healthz, the one address its page asks.
 # Added only when the upstream sent no Access-Control-Allow-Origin itself (never two values); no credentials.
-map "$http_origin|$upstream_http_access_control_allow_origin" $native_shell_origin {
-  "~^(http://tauri\.localhost|tauri://localhost|https://localhost|capacitor://localhost)\|$" $http_origin;
+map "$http_origin|$upstream_http_access_control_allow_origin|$uri" $native_shell_origin {
+  "~^(http://tauri\.localhost|tauri://localhost|https://localhost)\|\|" $http_origin;
+  "~^capacitor://localhost\|\|/healthz$" $http_origin;
   default "";
 }
 

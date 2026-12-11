@@ -2,7 +2,9 @@
  * Desktop sign-in through the system browser (RFC 8252 loopback redirect + RFC 7636 PKCE). Google refuses embedded
  * webviews, so the Windows app opens /desktop-sign-in in the user's browser, where every web sign-in works (password,
  * Google, two-step). The signed-in page asks POST /desktop/handoff for a one-time code bound to the app's PKCE
- * challenge and sends the browser to the app's listener on 127.0.0.1; the app trades code + verifier at
+ * challenge and sends the browser to the app's listener on 127.0.0.1 (Android, `target: "android"`: to the app's
+ * verified App Link on this host, /app/android-callback, which Android delivers only to the app signed with the key
+ * named in /.well-known/assetlinks.json); the app trades code + verifier at
  * POST /desktop/exchange for a new session of its own (bearer, set-auth-token). The code lives 60 s, works once (also
  * when the verifier is wrong) and is useless without the verifier, which never leaves the app.
  */
@@ -50,14 +52,27 @@ function refuseForeignPage(headers: Headers | undefined, trustedOrigins: readonl
   if (foreign) throw new APIError("FORBIDDEN", { code: "INVALID_ORIGIN", message: "Invalid origin." });
 }
 
-export function desktopHandoff({ store, log, trustedOrigins }: { store: SecurityStore; log: LogFn; trustedOrigins: readonly string[] }): BetterAuthPlugin {
+/** The Android app's App Link (docs/AUTH.md §8): its intent filter claims exactly this path on the public host. */
+export const ANDROID_CALLBACK_PATH = "/app/android-callback";
+
+/** Where the browser takes the code: the loopback listener of `port`, or the Android App Link; null for anything else. */
+function callbackBase(body: Record<string, unknown>, publicOrigin: string): string | null {
+  const { port, target } = body;
+  if (target === undefined) {
+    const portOk = typeof port === "number" && Number.isInteger(port) && port >= 1024 && port <= 65535;
+    return portOk ? `http://127.0.0.1:${port}/callback` : null;
+  }
+  return target === "android" && port === undefined ? `${publicOrigin}${ANDROID_CALLBACK_PATH}` : null;
+}
+
+export function desktopHandoff({ store, log, trustedOrigins, publicOrigin }: { store: SecurityStore; log: LogFn; trustedOrigins: readonly string[]; publicOrigin: string }): BetterAuthPlugin {
   return {
     id: "verba-desktop-handoff",
     endpoints: {
       desktopHandoff: createAuthEndpoint("/desktop/handoff", { method: "POST", use: [sensitiveSessionMiddleware], body: anyObject }, async (ctx) => {
-        const { challenge, state, port } = ctx.body;
-        const portOk = typeof port === "number" && Number.isInteger(port) && port >= 1024 && port <= 65535;
-        if (typeof challenge !== "string" || !CHALLENGE.test(challenge) || typeof state !== "string" || !STATE.test(state) || !portOk) throw invalidRequest();
+        const { challenge, state } = ctx.body;
+        const callback = callbackBase(ctx.body, publicOrigin);
+        if (typeof challenge !== "string" || !CHALLENGE.test(challenge) || typeof state !== "string" || !STATE.test(state) || !callback) throw invalidRequest();
         const code = generateRandomString(43);
         const { user, session } = ctx.context.session;
         await ctx.context.internalAdapter.createVerificationValue({
@@ -65,8 +80,8 @@ export function desktopHandoff({ store, log, trustedOrigins }: { store: Security
           value: JSON.stringify({ userId: user.id, sessionId: session.id, challenge }),
           expiresAt: new Date(Date.now() + CODE_TTL_MS),
         });
-        // Only the app's own loopback listener: never another host or a caller-chosen path.
-        return ctx.json({ redirect: `http://127.0.0.1:${port}/callback?code=${code}&state=${state}` });
+        // Only the app's own loopback listener or its App Link: never another host or a caller-chosen path.
+        return ctx.json({ redirect: `${callback}?code=${code}&state=${state}` });
       }),
       desktopExchange: createAuthEndpoint("/desktop/exchange", { method: "POST", body: anyObject }, async (ctx) => {
         const h = ctx.request?.headers ?? ctx.headers;

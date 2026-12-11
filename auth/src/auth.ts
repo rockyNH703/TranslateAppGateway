@@ -170,8 +170,8 @@ export function createAuth(config: AuthServiceConfig, deps: AuthDeps) {
         twoFactorCookieMaxAge: 600,
         backupCodeOptions: { amount: 10, length: 10, storeBackupCodes: "encrypted" },
       }),
-      // Windows app sign-in through the system browser (one-time code + PKCE).
-      desktopHandoff({ store: security, log: deps.log, trustedOrigins: [config.publicOrigin, ...config.nativeOrigins] }),
+      // Windows and Android app sign-in through the system browser (one-time code + PKCE).
+      desktopHandoff({ store: security, log: deps.log, trustedOrigins: [config.publicOrigin, ...config.nativeOrigins], publicOrigin: config.publicOrigin }),
       // Last, so its after hook sees the final cookies (no bearer copy of a session two-step sign-in replaced).
       bearer({ requireSignature: true }),
       jwt({

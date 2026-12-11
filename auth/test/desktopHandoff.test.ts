@@ -241,6 +241,39 @@ describe("desktop sign-in through the browser (one-time code + PKCE)", () => {
     expect(late.json.code).toBe("INVALID_CODE");
   });
 
+  it("returns an Android app's code through its App Link on this host, never a port", async () => {
+    const email = "android-handoff@example.test";
+    const cookie = await verifiedUser(email);
+    const p = pkce();
+    const res = await post("/v1/auth/desktop/handoff", { challenge: p.challenge, state: p.state, target: "android" }, { cookie });
+    expect(res.status).toBe(200);
+    const redirect = new URL(((await res.json()) as { redirect: string }).redirect);
+    expect(`${redirect.origin}${redirect.pathname}`).toBe(`${origin}/app/android-callback`);
+    expect([...redirect.searchParams.keys()]).toEqual(["code", "state"]);
+    expect(redirect.searchParams.get("state")).toBe(p.state);
+
+    // The Android shell's page is the hosted app itself: same origin, so the session arrives as the HttpOnly cookie.
+    const ex = await post("/v1/auth/desktop/exchange", { code: redirect.searchParams.get("code"), verifier: p.verifier });
+    expect(ex.status).toBe(200);
+    expect(((await ex.json()) as { user: { email: string } }).user.email).toBe(email);
+    expect(cookieNamed(ex, "session_token")).toBeTruthy();
+  });
+
+  it("refuses an Android hand-off with a port, another target, or no target", async () => {
+    const cookie = await verifiedUser("android-input@example.test");
+    const p = pkce();
+    for (const body of [
+      { challenge: p.challenge, state: p.state, target: "android", port: 49152 },
+      { challenge: p.challenge, state: p.state, target: "ios" },
+      { challenge: p.challenge, state: p.state, target: "Android" },
+      { challenge: p.challenge, state: p.state },
+    ]) {
+      const res = await post("/v1/auth/desktop/handoff", body, { cookie });
+      expect(res.status).toBe(400);
+      expect(((await res.json()) as { code: string }).code).toBe("INVALID_REQUEST");
+    }
+  });
+
   it("ends the app's session when the user signs out everywhere on the web", async () => {
     const cookie = await verifiedUser("desk-revoke@example.test");
     const h = await handoff(cookie);

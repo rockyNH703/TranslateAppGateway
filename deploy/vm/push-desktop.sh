@@ -15,7 +15,8 @@ set -euo pipefail
 env=${1:-}
 case "$env" in prod) project=translateapp ;; staging) project=translateapp-staging ;; *) echo "usage: $0 prod|staging <channel-dir>|--rollback" >&2; exit 1 ;; esac
 VM=${VM:-root@10.1.50.94}
-TARGET=windows-x86_64
+TARGET=${TARGET:-windows-x86_64} # macOS: TARGET=darwin-aarch64 / darwin-x86_64 (web repo docs/MACOS.md)
+case $TARGET in windows-x86_64|darwin-aarch64|darwin-x86_64) ;; *) echo "push-desktop: unknown TARGET $TARGET" >&2; exit 2 ;; esac
 remote_dir=/opt/$project/desktop/$TARGET
 ssh_vm() { ssh -o BatchMode=yes "$VM" "$@"; }
 

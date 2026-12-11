@@ -74,6 +74,7 @@ fail_back() {
   die "deploy of $RELEASE failed"
 }
 
+install -d -m 0755 "$APP_DIR/desktop" # the desktop update channel the edge serves (push-desktop.sh)
 [ -f "$APP_DIR/.env" ] && cp "$APP_DIR/.env" "$APP_DIR/.env.previous"
 write_env "$RELEASE" "$APP_DIR/.env"
 check_backup_window

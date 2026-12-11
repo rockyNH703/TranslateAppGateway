@@ -19,7 +19,8 @@ limit_req_zone $client_ip zone=auth:1m rate=60r/m;
 limit_req_status 429;
 # index.html (`/` and every SPA fallback) is revalidated on each load, so a deploy never leaves browsers on a stale index
 # that points at removed hashed assets. An empty value adds no header (assets keep `expires`, the API its own no-store).
-map $uri $index_cache_control { /index.html "no-cache"; default ""; }
+# The desktop update channel's latest.json is revalidated too: a release (or a rollback) reaches apps on their next check.
+map $uri $index_cache_control { /index.html "no-cache"; ~^/desktop/[a-z0-9_-]+/latest\.json$ "no-cache"; default ""; }
 # During a hostname move (deploy.conf LEGACY_HOSTS) pages on an old name redirect to the public name; the old name's API,
 # assets and live speech keep working, so tabs already open there are not cut off.
 map $host $legacy_page { default 1; __PUBLIC_HOST__ 0; }
@@ -115,6 +116,13 @@ server {
     proxy_buffering off; # translate streams (SSE)
     proxy_read_timeout 120s; # gateway upstream ceiling is 90 s
     proxy_send_timeout 120s;
+  }
+
+  # Verba's desktop update channel (deploy/vm/push-desktop.sh): latest.json and signed installers, static files only.
+  # The app verifies every installer's signature itself; the channel only has to be served unchanged.
+  location /desktop/ {
+    root /usr/share/verba;
+    try_files $uri =404;
   }
 
   location /assets/ {

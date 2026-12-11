@@ -27,6 +27,7 @@ services:
     volumes:
       - ${APP_DIR:?}/releases/${RELEASE:?}/web:/usr/share/nginx/html:ro
       - ${APP_DIR}/releases/${RELEASE}/edge.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${APP_DIR}/desktop:/usr/share/verba/desktop:ro # update channel, outside releases (push-desktop.sh)
     tmpfs: [/tmp]
     mem_limit: 48m
     memswap_limit: 48m

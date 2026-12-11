@@ -89,6 +89,11 @@ sed -n '/^map "\$http_origin|/,/^}/p' edge.conf.template | grep -qF '"~^(http://
   grep -qF '  add_header Access-Control-Allow-Origin $native_shell_origin always;' edge.conf.template &&
   ! grep -qi 'Access-Control-Allow-Credentials' edge.conf.template &&
   pass "edge: CORS only for the desktop shell origins, only when upstream sent none, never with credentials" || fail "edge: desktop shell CORS"
+sed -n '/^  location \/desktop\/ {/,/^  }/p' edge.conf.template | grep -q 'try_files $uri =404;' &&
+  ! sed -n '/^  location \/desktop\/ {/,/^  }/p' edge.conf.template | grep -q 'proxy_pass\|autoindex' &&
+  grep -qF '~^/desktop/[a-z0-9_-]+/latest\.json$ "no-cache"' edge.conf.template &&
+  grep -qF '${APP_DIR}/desktop:/usr/share/verba/desktop:ro' compose.yaml &&
+  pass "edge: desktop update channel is static, read-only, latest.json revalidated" || fail "edge: desktop update channel"
 grep -q 'return 30[127] [^;]*\$uri' edge.conf.template && fail "edge: a redirect uses the decoded \$uri (CRLF injection)" || pass "edge: redirects keep the encoded \$request_uri"
 echo "validate: $fails failure(s)"
 exit $((fails > 0))

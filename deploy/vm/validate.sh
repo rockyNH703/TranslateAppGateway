@@ -85,10 +85,17 @@ grep -qF 'if ($http_cf_connecting_ip != "") { return 404; }' edge.conf.template 
 grep -q '/index.html "no-cache"' edge.conf.template && grep -q 'add_header Cache-Control $index_cache_control always;' edge.conf.template && pass "edge: index.html revalidated (no-cache)" || fail "edge: index.html cacheable"
 grep -q '^  proxy_hide_header X-Content-Type-Options;' edge.conf.template && grep -q '^  proxy_hide_header Referrer-Policy;' edge.conf.template && pass "edge: gateway security headers not duplicated" || fail "edge: duplicate security headers"
 grep -q 'proxy_hide_header\|add_header' <(sed -n '/^  location/,/^  }/p' edge.conf.template) && fail "edge: a location-level add_header/proxy_hide_header drops the server-level ones" || pass "edge: headers set only at server level"
-sed -n '/^map "\$http_origin|/,/^}/p' edge.conf.template | grep -qF '"~^(http://tauri\.localhost|tauri://localhost)\|$" $http_origin;' &&
+sed -n '/^map "\$http_origin|/,/^}/p' edge.conf.template | grep -qF '"~^(http://tauri\.localhost|tauri://localhost|https://localhost)\|$" $http_origin;' &&
   grep -qF '  add_header Access-Control-Allow-Origin $native_shell_origin always;' edge.conf.template &&
   ! grep -qi 'Access-Control-Allow-Credentials' edge.conf.template &&
-  pass "edge: CORS only for the desktop shell origins, only when upstream sent none, never with credentials" || fail "edge: desktop shell CORS"
+  pass "edge: CORS only for the desktop and Android shell origins, only when upstream sent none, never with credentials" || fail "edge: native shell CORS"
+# Android App Links: assetlinks.json is a static JSON answer (no proxy, no redirect) naming only Verba's package.
+assetlinks=$(sed -n '/^  location = \/.well-known\/assetlinks.json {/,/^  }/p' edge.conf.template)
+grep -q 'default_type application/json;' <<<"$assetlinks" &&
+  grep -q "return 200 '\[{\"relation\":\[\"delegate_permission/common.handle_all_urls\"\]" <<<"$assetlinks" &&
+  grep -q '"package_name":"com.verba.translator","sha256_cert_fingerprints":\["\([0-9A-F]\{2\}:\)\{31\}[0-9A-F]\{2\}"\]' <<<"$assetlinks" &&
+  ! grep -q 'proxy_pass\|return 30' <<<"$assetlinks" &&
+  pass "edge: assetlinks.json static, application/json, one package and certificate" || fail "edge: assetlinks.json"
 sed -n '/^  location \/desktop\/ {/,/^  }/p' edge.conf.template | grep -q 'try_files $uri =404;' &&
   ! sed -n '/^  location \/desktop\/ {/,/^  }/p' edge.conf.template | grep -q 'proxy_pass\|autoindex' &&
   grep -qF '~^/desktop/[a-z0-9_-]+/latest\.json$ "no-cache"' edge.conf.template &&

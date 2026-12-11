@@ -26,9 +26,10 @@ map $uri $index_cache_control { /index.html "no-cache"; ~^/desktop/[a-z0-9_-]+/l
 map $host $legacy_page { default 1; __PUBLIC_HOST__ 0; }
 # Verba's desktop shell: its bundled start page (origin http://tauri.localhost or tauri://localhost) probes /healthz before
 # loading the hosted app, and must be able to read the edge's own refusals (413, 429, 502, 504) instead of a bare network
-# error. Added only when the upstream sent no Access-Control-Allow-Origin itself (never two values); no credentials.
+# error. The Android shell's bundled error page (origin https://localhost, served by the app itself) does the same.
+# Added only when the upstream sent no Access-Control-Allow-Origin itself (never two values); no credentials.
 map "$http_origin|$upstream_http_access_control_allow_origin" $native_shell_origin {
-  "~^(http://tauri\.localhost|tauri://localhost)\|$" $http_origin;
+  "~^(http://tauri\.localhost|tauri://localhost|https://localhost)\|$" $http_origin;
   default "";
 }
 
@@ -70,6 +71,13 @@ server {
   proxy_hide_header Referrer-Policy;
 
   location = /healthz { proxy_pass http://$gateway/healthz; access_log off; }
+  # Verba for Android (gateway docs/AUTH.md §8): Digital Asset Links, so Android opens https://<host>/app/android-callback
+  # only in the app signed with this certificate (App Link autoVerify, and Chrome's Auth Tab checks it before returning
+  # the sign-in to the app). Public data: package name and the release certificate's SHA-256 (web repo docs/ANDROID.md).
+  location = /.well-known/assetlinks.json {
+    default_type application/json;
+    return 200 '[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"com.verba.translator","sha256_cert_fingerprints":["B8:EE:E6:40:DD:68:CF:0E:C9:A7:27:32:CE:EA:55:14:46:4F:EB:D3:CD:B5:92:0D:F9:7B:DC:EF:A3:04:27:E7"]}}]';
+  }
   # Readiness pings the database: answered only for local checks (no CF-Connecting-IP), never from the internet.
   location = /readyz {
     if ($http_cf_connecting_ip != "") { return 404; }

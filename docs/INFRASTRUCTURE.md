@@ -291,6 +291,14 @@ Consequence: the quick tunnel (D-021) serves the **web app only**. Windows, macO
 made; the Tauri CSP in CB1 (`src-tauri/tauri.conf.json`) currently lists `translate.namahos.com` and must match it.
 
 ## 22. Production status (2026-12-10)
+
+**2026-12-11: Windows 0.3.2, desktop update channel LIVE** (release r20261211T052827Z-ab5be41-e36a249-ab5be41).
+- Edge serves `/opt/translateapp/desktop` read-only at `/desktop/` (`latest.json` no-cache). Publish:
+  `deploy/vm/push-desktop.sh prod <web repo>/release/windows/channel`; undo: `push-desktop.sh prod --rollback`.
+  Update signing key: `%USERPROFILE%\.verba\updater` on the build PC (back it up; without it no app can be updated).
+- Migration 004 no longer narrows `auth_events_type_check` after 005 (deploy r20261211T052224Z failed on it and
+  auto-rolled back; production was never down).
+- Verified: real updates 0.3.0 -> 0.3.1 -> 0.3.2, refusals 6/6, rollback 2/2, edge 41/41, desktop hand-off 28/28.
 **Windows app (hosted-frontend shell) LIVE** (2026-12-10 13:22 UTC): release
 `r20261210T132255Z-0c63d0f-18075f0-0c63d0f` (migration 005: audit type `desktop_handoff`). Owner direction: one hosted
 web app, thin native shells (web repo `docs/CLIENTS.md`). Server side: `POST /v1/auth/desktop/handoff|exchange`

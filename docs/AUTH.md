@@ -38,7 +38,7 @@ Rules for every client:
 | Sign out one device | `POST /devices/revoke {id}` | Own devices only (`404 DEVICE_NOT_FOUND` otherwise) |
 | Sign out other devices / everywhere | `POST /revoke-other-sessions`, `POST /revoke-sessions` | |
 | Delete account | `POST /delete-user {password}` | Password re-check; sessions, credentials and audit rows go with it |
-| Desktop sign-in, browser half | `POST /desktop/handoff {challenge, state, port}` (signed-in web page) → `{redirect}` | §8; `401` signed out, `400 INVALID_REQUEST`; 10 / min |
+| Desktop / Android sign-in, browser half | `POST /desktop/handoff {challenge, state, port}` or `{challenge, state, target: "android"}` (signed-in web page) → `{redirect}` | §8; `401` signed out, `400 INVALID_REQUEST`; 10 / min |
 | Desktop sign-in, app half | `POST /desktop/exchange {code, verifier}` → `{user}` + a new session | §8; `400 INVALID_CODE` (expired, used, wrong verifier); 10 / min |
 
 Password policy (sign-up, reset, change): 10–128 characters (`PASSWORD_TOO_SHORT` / `_TOO_LONG`), not on the
@@ -147,7 +147,7 @@ only their browser sign-in (§8) is desktop-specific. The list below is for apps
    webview client may read (CORS): `set-auth-token`, `set-two-factor-token`, `set-trust-device-token`, `retry-after`,
    `x-retry-after`.
 
-## 8. Desktop sign-in through the browser (RFC 8252 loopback + RFC 7636 PKCE)
+## 8. Desktop and Android sign-in through the browser (RFC 8252 loopback or App Link + RFC 7636 PKCE)
 
 For Google (and anyone who prefers signing in in their browser) the desktop app never shows a provider page itself:
 1. The app makes a random `verifier` (43–128 characters of `[A-Za-z0-9-._~]`), `challenge = base64url(SHA-256(verifier))`
@@ -166,3 +166,16 @@ Properties: no client secret in the app; an intercepted code is useless without 
 user action in the browser (choosing the account at Google, or Continue); the new session appears in Devices and ends
 with "sign out everywhere" like any other. Residual risk, accepted: another program on the same PC listening on the
 attempt's port while the user is lured into choosing an account (a registered `verba://` link would close it).
+
+**Android (since 2026-12-11).** The Android shell (web repo `mobile-shell/`, docs/ANDROID.md) uses the same two
+endpoints with no port: it opens `/desktop-sign-in?target=android&challenge&state&provider=google` in a Chrome Auth Tab
+(Custom Tab fallback), and the signed-in page sends `POST /desktop/handoff {challenge, state, target: "android"}` →
+`{redirect: "<PUBLIC_ORIGIN>/app/android-callback?code&state"}`. `port` and `target` together, any other `target`, or
+neither are `400 INVALID_REQUEST`; the address is built from `PUBLIC_ORIGIN`, never from the request. The return is a
+verified Android App Link: the edge serves `/.well-known/assetlinks.json` (static, `deploy/vm/edge.conf.template`:
+package `com.verba.translator` and the release certificate's SHA-256; a new signing key or Play App Signing means
+adding its fingerprint there), Chrome's Auth Tab checks it before handing the redirect to the app, and the app's
+intent filter (`autoVerify`) claims exactly `/app/android-callback`. The app checks `state`, the hosted page (which
+holds the verifier) calls `POST /desktop/exchange` same-origin and gets the HttpOnly session cookie. Even an app that
+intercepted the link would hold a code it cannot trade. The edge also answers `/healthz` CORS for the shell's bundled
+error page (origin `https://localhost`, no credentials).

@@ -30,7 +30,7 @@ channel=${2:?usage: $0 prod|staging <channel-dir>}
 latest=$channel/$TARGET/latest.json
 [ -f "$latest" ] || { echo "no $latest" >&2; exit 1; }
 # Version, installer name and host from latest.json; the installer and its signature must be there and match it.
-read -r version file host < <(node -e '
+info=$(node -e '
   const l = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
   const p = l.platforms?.[process.argv[2]];
   if (!/^\d+\.\d+\.\d+$/.test(l.version) || !p?.url || !p?.signature) throw new Error("latest.json is incomplete");
@@ -38,8 +38,10 @@ read -r version file host < <(node -e '
   const name = decodeURIComponent(u.pathname.split("/").pop());
   if (u.protocol !== "https:" || u.pathname !== `/desktop/${process.argv[2]}/${l.version}/${name}`) throw new Error("unexpected url " + p.url);
   if (!/^[A-Za-z0-9._-]+$/.test(name)) throw new Error("unexpected file name " + name);
-  console.log(l.version, name, u.host);' "$latest" "$TARGET")
+  console.log(l.version, name, u.host);' "$latest" "$TARGET") # a bad latest.json stops here (set -e)
+read -r version file host <<<"$info"
 dir=$channel/$TARGET/$version
+[ -z "$(find "$dir" -type l)" ] || { echo "refusing: $dir contains symlinks" >&2; exit 1; }
 [ -f "$dir/$file" ] && [ -f "$dir/$file.sig" ] || { echo "missing $dir/$file or its .sig" >&2; exit 1; }
 signature=$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).platforms[process.argv[2]].signature)' "$latest" "$TARGET")
 [ "$(tr -d '\r\n' < "$dir/$file.sig")" = "$(printf %s "$signature" | tr -d '\r\n')" ] || { echo "latest.json's signature is not $file.sig" >&2; exit 1; }
@@ -48,7 +50,7 @@ public_host=$(ssh_vm "sed -n 's/^PUBLIC_HOST=//p' /etc/$project/deploy.conf" | t
 digest=$(sha256sum "$dir/$file" | cut -d' ' -f1)
 
 echo "publishing Verba $version to $env ($host)"
-tar -C "$channel/$TARGET" -c "$version" | ssh_vm "set -e; install -d -m 0755 $remote_dir; tar -x -C $remote_dir --no-same-owner"
+tar -C "$channel/$TARGET" -c "$version" | ssh_vm "set -e; install -d -m 0755 $remote_dir; tar -x -C $remote_dir --no-same-owner --no-same-permissions"
 ssh_vm "set -e; cd $remote_dir; chmod -R a+rX $version
   echo '$digest  $version/$file' | sha256sum -c --quiet
   cat > latest.json.tmp; [ ! -f latest.json ] || cp latest.json latest.json.prev; chmod 0644 latest.json.tmp; mv -f latest.json.tmp latest.json" < "$latest"

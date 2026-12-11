@@ -4,7 +4,9 @@
  * Google, two-step). The signed-in page asks POST /desktop/handoff for a one-time code bound to the app's PKCE
  * challenge and sends the browser to the app's listener on 127.0.0.1 (Android, `target: "android"`: to the app's
  * verified App Link on this host, /app/android-callback, which Android delivers only to the app signed with the key
- * named in /.well-known/assetlinks.json); the app trades code + verifier at
+ * named in /.well-known/assetlinks.json; iOS, `target: "ios"`: to /app/ios-callback on this host, which the app's
+ * ASWebAuthenticationSession takes before it loads, for the app named in /.well-known/apple-app-site-association);
+ * the app trades code + verifier at
  * POST /desktop/exchange for a new session of its own (bearer, set-auth-token). The code lives 60 s, works once (also
  * when the verifier is wrong) and is useless without the verifier, which never leaves the app.
  */
@@ -54,15 +56,19 @@ function refuseForeignPage(headers: Headers | undefined, trustedOrigins: readonl
 
 /** The Android app's App Link (docs/AUTH.md §8): its intent filter claims exactly this path on the public host. */
 export const ANDROID_CALLBACK_PATH = "/app/android-callback";
+/** The iOS app's return (docs/AUTH.md §8): its ASWebAuthenticationSession https callback matches exactly this path. */
+export const IOS_CALLBACK_PATH = "/app/ios-callback";
+const MOBILE_CALLBACK_PATHS: Readonly<Record<string, string>> = { android: ANDROID_CALLBACK_PATH, ios: IOS_CALLBACK_PATH };
 
-/** Where the browser takes the code: the loopback listener of `port`, or the Android App Link; null for anything else. */
+/** Where the browser takes the code: the loopback listener of `port`, or the mobile app's path; null for anything else. */
 function callbackBase(body: Record<string, unknown>, publicOrigin: string): string | null {
   const { port, target } = body;
   if (target === undefined) {
     const portOk = typeof port === "number" && Number.isInteger(port) && port >= 1024 && port <= 65535;
     return portOk ? `http://127.0.0.1:${port}/callback` : null;
   }
-  return target === "android" && port === undefined ? `${publicOrigin}${ANDROID_CALLBACK_PATH}` : null;
+  const path = typeof target === "string" && Object.hasOwn(MOBILE_CALLBACK_PATHS, target) ? MOBILE_CALLBACK_PATHS[target] : undefined;
+  return path && port === undefined ? `${publicOrigin}${path}` : null;
 }
 
 export function desktopHandoff({ store, log, trustedOrigins, publicOrigin }: { store: SecurityStore; log: LogFn; trustedOrigins: readonly string[]; publicOrigin: string }): BetterAuthPlugin {
@@ -80,7 +86,7 @@ export function desktopHandoff({ store, log, trustedOrigins, publicOrigin }: { s
           value: JSON.stringify({ userId: user.id, sessionId: session.id, challenge }),
           expiresAt: new Date(Date.now() + CODE_TTL_MS),
         });
-        // Only the app's own loopback listener or its App Link: never another host or a caller-chosen path.
+        // Only the app's own loopback listener or its fixed mobile path: never another host or a caller-chosen path.
         return ctx.json({ redirect: `${callback}?code=${code}&state=${state}` });
       }),
       desktopExchange: createAuthEndpoint("/desktop/exchange", { method: "POST", body: anyObject }, async (ctx) => {

@@ -176,12 +176,24 @@ APPLE_APP_BUNDLE_IDS=$(conf_value APPLE_APP_BUNDLE_IDS)
 EOF
 }
 
+# ios_app_id: the iOS app's id for apple-app-site-association (deploy.conf IOS_APP_ID=<Team ID>.<bundle id>, e.g.
+# ABCDE12345.com.verba.translator; public, not a secret). Empty: the edge serves no association file (404).
+ios_app_id() {
+  local id
+  id=$(sed -n 's/^IOS_APP_ID=//p' "$ETC_DIR/deploy.conf" 2>/dev/null | tail -n 1 || true)
+  [ -z "$id" ] || [[ "$id" =~ ^[A-Z0-9]{10}\.[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+$ ]] ||
+    die "invalid IOS_APP_ID '$id' in $ETC_DIR/deploy.conf (the Apple Team ID, a dot, the bundle id)"
+  printf '%s' "$id"
+}
+
 # render_edge <release dir> <hostname>: writes the release's edge config for that public hostname.
 render_edge() {
   [[ "$2" =~ ^[a-z0-9.-]+$ ]] || die "invalid hostname '$2'"
-  local legacy
+  local legacy ios
   legacy=$(legacy_hosts)
-  sed -e "s/__PUBLIC_HOST__/$2/g" -e "s/__LEGACY_HOSTS__/$legacy/g" "$1/kit/edge.conf.template" |
+  ios=$(ios_app_id) || exit 1 # ios_app_id has said why
+  sed -e "s/__PUBLIC_HOST__/$2/g" -e "s/__LEGACY_HOSTS__/$legacy/g" -e "s/__IOS_APP_ID__/$ios/g" "$1/kit/edge.conf.template" |
+    { if [ -z "$ios" ]; then grep -v '# ios-aasa'; else cat; fi; } |
     { if [ "$ENVIRONMENT" = staging ]; then grep -v '# prod-only'; else cat; fi; } >"$1/edge.conf"
   chmod 0644 "$1/edge.conf"
 }

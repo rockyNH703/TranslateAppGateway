@@ -38,7 +38,7 @@ Rules for every client:
 | Sign out one device | `POST /devices/revoke {id}` | Own devices only (`404 DEVICE_NOT_FOUND` otherwise) |
 | Sign out other devices / everywhere | `POST /revoke-other-sessions`, `POST /revoke-sessions` | |
 | Delete account | `POST /delete-user {password}` | Password re-check; sessions, credentials and audit rows go with it |
-| Desktop / Android sign-in, browser half | `POST /desktop/handoff {challenge, state, port}` or `{challenge, state, target: "android"}` (signed-in web page) → `{redirect}` | §8; `401` signed out, `400 INVALID_REQUEST`; 10 / min |
+| Desktop / Android / iOS sign-in, browser half | `POST /desktop/handoff {challenge, state, port}` or `{challenge, state, target: "android" \| "ios"}` (signed-in web page) → `{redirect}` | §8; `401` signed out, `400 INVALID_REQUEST`; 10 / min |
 | Desktop sign-in, app half | `POST /desktop/exchange {code, verifier}` → `{user}` + a new session | §8; `400 INVALID_CODE` (expired, used, wrong verifier); 10 / min |
 
 Password policy (sign-up, reset, change): 10–128 characters (`PASSWORD_TOO_SHORT` / `_TOO_LONG`), not on the
@@ -147,7 +147,7 @@ only their browser sign-in (§8) is desktop-specific. The list below is for apps
    webview client may read (CORS): `set-auth-token`, `set-two-factor-token`, `set-trust-device-token`, `retry-after`,
    `x-retry-after`.
 
-## 8. Desktop and Android sign-in through the browser (RFC 8252 loopback or App Link + RFC 7636 PKCE)
+## 8. Desktop, Android and iOS sign-in through the browser (RFC 8252 loopback, App Link or https callback + RFC 7636 PKCE)
 
 For Google (and anyone who prefers signing in in their browser) the desktop app never shows a provider page itself:
 1. The app makes a random `verifier` (43–128 characters of `[A-Za-z0-9-._~]`), `challenge = base64url(SHA-256(verifier))`
@@ -179,3 +179,18 @@ intent filter (`autoVerify`) claims exactly `/app/android-callback`. The app che
 holds the verifier) calls `POST /desktop/exchange` same-origin and gets the HttpOnly session cookie. Even an app that
 intercepted the link would hold a code it cannot trade. The edge also answers `/healthz` CORS for the shell's bundled
 error page (origin `https://localhost`, no credentials).
+
+**iOS (branch `ios-handoff`, not deployed yet).** The iOS shell (web repo `mobile-shell/ios`, docs/IOS.md) does the
+same with `target: "ios"`: it opens `/desktop-sign-in?target=ios&challenge&state&provider=google` in an
+`ASWebAuthenticationSession` (shares Safari's cookies; iOS 17.4+, the app's minimum) with the https callback
+`<host>/app/ios-callback`, and the signed-in page's `POST /desktop/handoff {challenge, state, target: "ios"}` →
+`{redirect: "<PUBLIC_ORIGIN>/app/ios-callback?code&state"}`. The session takes that address before Safari loads it and
+gives it only to the app that opened the session; iOS allows an https callback only for a domain associated with the
+app through the `webcredentials` service, so the edge serves `/.well-known/apple-app-site-association` (static
+`application/json`, no redirect; `applinks` for exactly `/app/ios-callback` and `webcredentials`) for the app id in
+deploy.conf `IOS_APP_ID=<Team ID>.<bundle id>` (e.g. `ABCDE12345.com.verba.translator`; public, not a secret).
+Without `IOS_APP_ID` the file is not served (404) and the iOS app's Google sign-in cannot return; `render_edge`
+refuses a malformed value. Apple's CDN caches the file (up to about a day): deploy it before the first TestFlight
+build. The same rules as Android apply: fixed path from `PUBLIC_ORIGIN`, `state` checked by the app, the exchange made
+same-origin by the hosted page that holds the verifier. The error page's `/healthz` probe comes from origin
+`capacitor://localhost` (CORS, no credentials). Owner step: put the Team ID in `IOS_APP_ID` and deploy (`push.sh`).

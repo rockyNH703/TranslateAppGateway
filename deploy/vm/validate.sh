@@ -85,10 +85,10 @@ grep -qF 'if ($http_cf_connecting_ip != "") { return 404; }' edge.conf.template 
 grep -q '/index.html "no-cache"' edge.conf.template && grep -q 'add_header Cache-Control $index_cache_control always;' edge.conf.template && pass "edge: index.html revalidated (no-cache)" || fail "edge: index.html cacheable"
 grep -q '^  proxy_hide_header X-Content-Type-Options;' edge.conf.template && grep -q '^  proxy_hide_header Referrer-Policy;' edge.conf.template && pass "edge: gateway security headers not duplicated" || fail "edge: duplicate security headers"
 grep -q 'proxy_hide_header\|add_header' <(sed -n '/^  location/,/^  }/p' edge.conf.template) && fail "edge: a location-level add_header/proxy_hide_header drops the server-level ones" || pass "edge: headers set only at server level"
-sed -n '/^map "\$http_origin|/,/^}/p' edge.conf.template | grep -qF '"~^(http://tauri\.localhost|tauri://localhost|https://localhost)\|$" $http_origin;' &&
+sed -n '/^map "\$http_origin|/,/^}/p' edge.conf.template | grep -qF '"~^(http://tauri\.localhost|tauri://localhost|https://localhost|capacitor://localhost)\|$" $http_origin;' &&
   grep -qF '  add_header Access-Control-Allow-Origin $native_shell_origin always;' edge.conf.template &&
   ! grep -qi 'Access-Control-Allow-Credentials' edge.conf.template &&
-  pass "edge: CORS only for the desktop and Android shell origins, only when upstream sent none, never with credentials" || fail "edge: native shell CORS"
+  pass "edge: CORS only for the desktop, Android and iOS shell origins, only when upstream sent none, never with credentials" || fail "edge: native shell CORS"
 # Android App Links: assetlinks.json is a static JSON answer (no proxy, no redirect) naming only Verba's package.
 assetlinks=$(sed -n '/^  location = \/.well-known\/assetlinks.json {/,/^  }/p' edge.conf.template)
 grep -q 'default_type application/json;' <<<"$assetlinks" &&
@@ -102,5 +102,31 @@ sed -n '/^  location \/desktop\/ {/,/^  }/p' edge.conf.template | grep -q 'try_f
   grep -qF '${APP_DIR}/desktop:/usr/share/verba/desktop:ro' compose.yaml &&
   pass "edge: desktop update channel is static, read-only, latest.json revalidated" || fail "edge: desktop update channel"
 grep -q 'return 30[127] [^;]*\$uri' edge.conf.template && fail "edge: a redirect uses the decoded \$uri (CRLF injection)" || pass "edge: redirects keep the encoded \$request_uri"
+# iOS Associated Domains: apple-app-site-association is a static JSON answer (no proxy, no redirect) for one app id
+# from deploy.conf IOS_APP_ID, only for the sign-in return path; without IOS_APP_ID it is not served at all.
+aasa=$(sed -n '/^  location = \/.well-known\/apple-app-site-association {/,/^  }/p' edge.conf.template)
+grep -q 'default_type application/json; # ios-aasa' <<<"$aasa" &&
+  grep -qF "return 200 '{\"applinks\":{\"details\":[{\"appIDs\":[\"__IOS_APP_ID__\"],\"components\":[{\"/\":\"/app/ios-callback\"}]}]},\"webcredentials\":{\"apps\":[\"__IOS_APP_ID__\"]}}'; # ios-aasa" <<<"$aasa" &&
+  [ "$(grep -c '# ios-aasa' edge.conf.template)" = "$(wc -l <<<"$aasa")" ] &&
+  ! grep -q 'proxy_pass\|return 30' <<<"$aasa" &&
+  pass "edge: apple-app-site-association static, application/json, one app id, only /app/ios-callback" || fail "edge: apple-app-site-association"
+aasa_render() { # aasa_render <IOS_APP_ID line or empty>: renders the template into a scratch release and prints it
+  local tmp
+  tmp=$(mktemp -d)
+  mkdir -p "$tmp/rel/kit" && cp edge.conf.template "$tmp/rel/kit/" && printf 'PUBLIC_HOST=verba.example.com\n%s\n' "$1" >"$tmp/deploy.conf"
+  (ETC_DIR=$tmp ENVIRONMENT=prod render_edge "$tmp/rel" verba.example.com && cat "$tmp/rel/edge.conf")
+  local status=$?
+  rm -rf "$tmp"
+  return $status
+}
+set +e
+aasa_render 'IOS_APP_ID=ABCDE12345.com.verba.translator' | grep -qF '"appIDs":["ABCDE12345.com.verba.translator"]' &&
+  pass "render_edge: IOS_APP_ID fills apple-app-site-association" || fail "render_edge: IOS_APP_ID not rendered"
+out=$(aasa_render '') && ! grep -q 'apple-app-site-association\|__IOS_APP_ID__' <<<"$out" && pass "render_edge: no IOS_APP_ID, no apple-app-site-association" || fail "render_edge: association served without IOS_APP_ID"
+for bad in 'IOS_APP_ID=abcde12345.com.verba.translator' 'IOS_APP_ID=ABCDE12345' 'IOS_APP_ID=ABCDE12345.com/x' "IOS_APP_ID=ABCDE12345.com.verba&x"; do
+  expect_die "render_edge rejects ${bad#IOS_APP_ID=}" aasa_render "$bad"
+done
+set -u
+
 echo "validate: $fails failure(s)"
 exit $((fails > 0))

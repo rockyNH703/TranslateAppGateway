@@ -259,12 +259,34 @@ describe("desktop sign-in through the browser (one-time code + PKCE)", () => {
     expect(cookieNamed(ex, "session_token")).toBeTruthy();
   });
 
-  it("refuses an Android hand-off with a port, another target, or no target", async () => {
+  it("returns an iOS app's code to /app/ios-callback on this host, never the Android path or a port", async () => {
+    const email = "ios-handoff@example.test";
+    const cookie = await verifiedUser(email);
+    const p = pkce();
+    const res = await post("/v1/auth/desktop/handoff", { challenge: p.challenge, state: p.state, target: "ios" }, { cookie });
+    expect(res.status).toBe(200);
+    const redirect = new URL(((await res.json()) as { redirect: string }).redirect);
+    expect(`${redirect.origin}${redirect.pathname}`).toBe(`${origin}/app/ios-callback`);
+    expect([...redirect.searchParams.keys()]).toEqual(["code", "state"]);
+    expect(redirect.searchParams.get("state")).toBe(p.state);
+
+    // The iOS shell's page is the hosted app itself too: the exchange is same-origin and sets the HttpOnly cookie.
+    const ex = await post("/v1/auth/desktop/exchange", { code: redirect.searchParams.get("code"), verifier: p.verifier });
+    expect(ex.status).toBe(200);
+    expect(((await ex.json()) as { user: { email: string } }).user.email).toBe(email);
+    expect(cookieNamed(ex, "session_token")).toBeTruthy();
+  });
+
+  it("refuses a mobile hand-off with a port, another target, or no target", async () => {
     const cookie = await verifiedUser("android-input@example.test");
     const p = pkce();
     for (const body of [
       { challenge: p.challenge, state: p.state, target: "android", port: 49152 },
-      { challenge: p.challenge, state: p.state, target: "ios" },
+      { challenge: p.challenge, state: p.state, target: "ios", port: 49152 },
+      { challenge: p.challenge, state: p.state, target: "iOS" },
+      { challenge: p.challenge, state: p.state, target: "macos" },
+      { challenge: p.challenge, state: p.state, target: "constructor" },
+      { challenge: p.challenge, state: p.state, target: "__proto__" },
       { challenge: p.challenge, state: p.state, target: "Android" },
       { challenge: p.challenge, state: p.state },
     ]) {

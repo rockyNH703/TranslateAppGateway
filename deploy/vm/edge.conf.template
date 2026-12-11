@@ -1,5 +1,6 @@
-# TranslateApp edge (nginx-unprivileged, port 8080 in the container). deploy.sh renders __PUBLIC_HOST__ and, for
-# staging, removes the lines marked `# prod-only`. One host: web at /, API at /v1/, live speech at /v1/asr/realtime.
+# TranslateApp edge (nginx-unprivileged, port 8080 in the container). deploy.sh renders __PUBLIC_HOST__ and
+# __IOS_APP_ID__ (deploy.conf IOS_APP_ID; unset: the lines marked ios-aasa are removed) and, for staging, removes the
+# lines marked `# prod-only`. One host: web at /, API at /v1/, live speech at /v1/asr/realtime.
 
 # Access log without query strings or headers (the speech token travels in Sec-WebSocket-Protocol). Set per server:
 # a server-level access_log replaces the image's http-level one, which logs $request (with the query string).
@@ -26,10 +27,11 @@ map $uri $index_cache_control { /index.html "no-cache"; ~^/desktop/[a-z0-9_-]+/l
 map $host $legacy_page { default 1; __PUBLIC_HOST__ 0; }
 # Verba's desktop shell: its bundled start page (origin http://tauri.localhost or tauri://localhost) probes /healthz before
 # loading the hosted app, and must be able to read the edge's own refusals (413, 429, 502, 504) instead of a bare network
-# error. The Android shell's bundled error page (origin https://localhost, served by the app itself) does the same.
+# error. The Android and iOS shells' bundled error page (origin https://localhost on Android, capacitor://localhost on
+# iOS, served by the app itself) does the same.
 # Added only when the upstream sent no Access-Control-Allow-Origin itself (never two values); no credentials.
 map "$http_origin|$upstream_http_access_control_allow_origin" $native_shell_origin {
-  "~^(http://tauri\.localhost|tauri://localhost|https://localhost)\|$" $http_origin;
+  "~^(http://tauri\.localhost|tauri://localhost|https://localhost|capacitor://localhost)\|$" $http_origin;
   default "";
 }
 
@@ -78,6 +80,13 @@ server {
     default_type application/json;
     return 200 '[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"com.verba.translator","sha256_cert_fingerprints":["B8:EE:E6:40:DD:68:CF:0E:C9:A7:27:32:CE:EA:55:14:46:4F:EB:D3:CD:B5:92:0D:F9:7B:DC:EF:A3:04:27:E7"]}}]';
   }
+  # Verba for iOS (gateway docs/AUTH.md §8): Associated Domains. webcredentials lets the app's ASWebAuthenticationSession
+  # take https://<host>/app/ios-callback (the sign-in return); applinks opens that path in the app. Public data: the app
+  # id <Team ID>.<bundle id> (deploy.conf IOS_APP_ID). Fetched by Apple's CDN: a static answer, never a redirect.
+  location = /.well-known/apple-app-site-association { # ios-aasa
+    default_type application/json; # ios-aasa
+    return 200 '{"applinks":{"details":[{"appIDs":["__IOS_APP_ID__"],"components":[{"/":"/app/ios-callback"}]}]},"webcredentials":{"apps":["__IOS_APP_ID__"]}}'; # ios-aasa
+  } # ios-aasa
   # Readiness pings the database: answered only for local checks (no CF-Connecting-IP), never from the internet.
   location = /readyz {
     if ($http_cf_connecting_ip != "") { return 404; }

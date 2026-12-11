@@ -18,10 +18,17 @@ CREATE INDEX IF NOT EXISTS "twoFactor_userId_idx" ON auth."twoFactor" ("userId")
 
 GRANT SELECT, INSERT, UPDATE, DELETE ON auth."twoFactor" TO auth_rw;
 
-ALTER TABLE auth.auth_events DROP CONSTRAINT IF EXISTS auth_events_type_check;
-ALTER TABLE auth.auth_events ADD CONSTRAINT auth_events_type_check CHECK (type IN ('sign_up', 'sign_in', 'sign_in_failed',
-  'sign_in_throttled', 'sign_out', 'email_verified', 'password_changed', 'password_reset', 'sessions_revoked',
-  'account_deleted', 'mfa_enabled', 'mfa_disabled', 'mfa_backup_codes_regenerated', 'mfa_challenge_passed',
-  'mfa_challenge_failed', 'social_sign_in', 'social_linked'));
+-- deploy.sh re-applies every migration on each deploy: once a later migration has widened this list (005), re-applying
+-- this one must not narrow it again (rows of the newer types would break it).
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM gw.schema_migrations WHERE version > 4) THEN
+    ALTER TABLE auth.auth_events DROP CONSTRAINT IF EXISTS auth_events_type_check;
+    ALTER TABLE auth.auth_events ADD CONSTRAINT auth_events_type_check CHECK (type IN ('sign_up', 'sign_in', 'sign_in_failed',
+      'sign_in_throttled', 'sign_out', 'email_verified', 'password_changed', 'password_reset', 'sessions_revoked',
+      'account_deleted', 'mfa_enabled', 'mfa_disabled', 'mfa_backup_codes_regenerated', 'mfa_challenge_passed',
+      'mfa_challenge_failed', 'social_sign_in', 'social_linked'));
+  END IF;
+END $$;
 
 INSERT INTO gw.schema_migrations (version) VALUES (4) ON CONFLICT (version) DO NOTHING;

@@ -152,14 +152,17 @@ only their browser sign-in (§8) is desktop-specific. The list below is for apps
 For Google (and anyone who prefers signing in in their browser) the desktop app never shows a provider page itself:
 1. The app makes a random `verifier` (43–128 characters of `[A-Za-z0-9-._~]`), `challenge = base64url(SHA-256(verifier))`
    and a random `state` (16–128 of `[A-Za-z0-9_-]`); it listens once on `127.0.0.1:<random port>` (5 minutes) and opens
-   `https://<host>/desktop-sign-in?port&challenge&state` in the system browser.
-2. The page signs the user in with any web method (password, Google, two-step), then asks "Sign in to Verba for Windows
-   as <email>?". Continue → `POST /desktop/handoff` → a one-time code (43 characters, 60 s, single use, bound to that
+   `https://<host>/desktop-sign-in?port&challenge&state&provider=google` in the system browser.
+2. The page goes straight to Google (`prompt=select_account`: the user picks the account on Google's page) and comes back
+   signed in; a sign-in made in that tab for that request hands over without a click (since 2026-12-11, owner: no
+   confirmation code). A visitor already signed in any other way must click Continue. `POST /desktop/handoff` → a one-time code (43 characters, 60 s, single use, bound to that
    account and the challenge; stored in the `verification` table) → the browser goes to
    `http://127.0.0.1:<port>/callback?code&state` (never another host or path).
 3. The app checks `state`, then `POST /desktop/exchange {code, verifier}`: the code is consumed atomically (a wrong
    verifier spends it too), the verifier must hash to the challenge, and a new session of its own is created for that
    account (audit `desktop_handoff`). In the hosted-frontend shell this request is same-origin, so the session arrives as
    the normal HttpOnly cookie.
-Properties: no client secret in the app; an intercepted code is useless without the verifier; the user confirms the
-hand-off on the web page; the new session appears in Devices and ends with "sign out everywhere" like any other.
+Properties: no client secret in the app; an intercepted code is useless without the verifier; the hand-off follows a
+user action in the browser (choosing the account at Google, or Continue); the new session appears in Devices and ends
+with "sign out everywhere" like any other. Residual risk, accepted: another program on the same PC listening on the
+attempt's port while the user is lured into choosing an account (a registered `verba://` link would close it).
